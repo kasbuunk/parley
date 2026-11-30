@@ -549,16 +549,62 @@ struct Request {
     args: Value,
 }
 
+/// How often [`listen`] checks that its socket file is still its own.
+const SOCKET_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Bind the socket at `path` (replacing a stale one) and answer tool calls on it
-/// until the process ends.
+/// until the process ends. If the file is deleted or replaced, bind it again:
+/// otherwise parley keeps listening on a socket nobody can reach, and every
+/// tool call is refused until a restart (29 Nov 2026, for 20 hours).
 pub fn listen(path: &Path, posts: Arc<Posts>) -> Result<()> {
+    listen_checking(path, posts, SOCKET_CHECK)
+}
+
+fn listen_checking(path: &Path, posts: Arc<Posts>, every: std::time::Duration) -> Result<()> {
+    let (listener, mut id) = bind(path)?;
+    let mut server = tokio::spawn(serve(listener, posts.clone()));
+    let path = path.to_path_buf();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            if file_id(&path).is_ok_and(|now| now == id) {
+                continue;
+            }
+            eprintln!(
+                "post socket: {} was removed or replaced; binding it again",
+                path.display()
+            );
+            match bind(&path) {
+                Ok((listener, new)) => {
+                    // Calls already accepted run in tasks of their own.
+                    server.abort();
+                    server = tokio::spawn(serve(listener, posts.clone()));
+                    id = new;
+                }
+                Err(e) => eprintln!("post socket: {e:#}"),
+            }
+        }
+    });
+    Ok(())
+}
+
+/// A fresh socket at `path`, and which file it is.
+fn bind(path: &Path) -> Result<(tokio::net::UnixListener, (u64, u64, i64, i64))> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(path);
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("could not bind {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    tokio::spawn(serve(listener, posts));
-    Ok(())
+    let id = file_id(path)?;
+    Ok((listener, id))
+}
+
+/// Device, inode and modification time: an inode number alone can be reused
+/// by the file that replaces it.
+fn file_id(path: &Path) -> std::io::Result<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path)?;
+    Ok((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
 }
 
 pub async fn serve(listener: tokio::net::UnixListener, posts: Arc<Posts>) {
@@ -1298,6 +1344,36 @@ mod tests {
         assert_eq!(got.lock().unwrap().len(), 0);
         assert!(call(mine.token.clone()).await.unwrap().is_ok());
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_or_deleted_socket_is_bound_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("post.sock");
+        let posts = Arc::new(Posts::default());
+        listen_checking(&sock, posts.clone(), std::time::Duration::from_millis(20)).unwrap();
+        let ticket = posts
+            .register(turn(Default::default(), Default::default(), tmp.path()))
+            .unwrap();
+
+        for replace in [true, false] {
+            std::fs::remove_file(&sock).unwrap();
+            if replace {
+                // Another process binds the path and exits.
+                drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+            }
+            let mut answered = false;
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let (s, t) = (sock.clone(), ticket.token.clone());
+                let call = move || call_socket(&s, &t, "post", &json!({"body": "hi"}));
+                if tokio::task::spawn_blocking(call).await.unwrap().is_ok() {
+                    answered = true;
+                    break;
+                }
+            }
+            assert!(answered, "not bound again (replaced: {replace})");
+        }
     }
 
     #[tokio::test]

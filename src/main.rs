@@ -185,6 +185,22 @@ fn sync_backoff(failures: u32) -> Duration {
     Duration::from_secs(1 << (failures - 1).min(3))
 }
 
+/// Take the data dir for this process, or fail if another parley has it.
+/// The kernel drops the lock when the process ends, however it ends.
+fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    file.try_lock()
+        .with_context(|| format!("another parley is running on {}", dir.display()))?;
+    Ok(file)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // `parley mcp`: the `post` tool's MCP server, started by Claude Code for
@@ -213,6 +229,11 @@ async fn main() -> Result<()> {
         let args: Vec<String> = env::args().skip(2).collect();
         return say::main(say::Args::parse(&args)?).await;
     }
+    // Anything else is a mistake (`parley --help`), not a reason to start
+    // a second bot.
+    if let Some(arg) = env::args().nth(1) {
+        bail!("unknown argument {arg:?}; use `mcp`, `say`, or none to run the bot");
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -221,6 +242,9 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Config::from_env()?;
+    // Before the login: a second bot must not touch the Matrix store or the
+    // socket. Held until the process ends.
+    let _only = lock_data_dir(&config.data_dir)?;
     let client = login().await?;
     println!("restored session for {}", client.user_id().unwrap());
 
@@ -2175,5 +2199,15 @@ mod tests {
         tx.send(()).unwrap();
         assert!(b.await.unwrap());
         assert!(runs.live.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_one_parley_per_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = lock_data_dir(tmp.path()).unwrap();
+        let e = lock_data_dir(tmp.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("another parley"), "{e:#}");
+        drop(first);
+        lock_data_dir(tmp.path()).unwrap();
     }
 }

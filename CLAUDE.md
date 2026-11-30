@@ -190,9 +190,12 @@ To roll back: `git revert`, build, restart, or point
 
 The NixOS side (the systemd unit) lives in `~/.config/nixos/modules/parley.nix`.
 
-Never `cargo run` (or start any second parley) on the lab: it logs in
-with the same session and store, and rebinds `post.sock`, so the running
-bot's tools stop working until it restarts.
+Never `cargo run` (or start any second parley) on the lab. Since 30 Nov a
+second one refuses to start (a lock on `lock` in the data dir, taken
+before the login), but builds from before that do not check it: they log
+in with the same session and store, and take over `post.sock`. If
+`post.sock` is removed or replaced, parley binds it again within 10 s and
+logs it (`journalctl -u parley | grep "post socket"`).
 
 ## Conventions
 
