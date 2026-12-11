@@ -99,6 +99,12 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   text message `🎤 <transcript>`. `voice` in room.toml: `reply` (default:
   the transcript is also posted as a reply, where the answer will come),
   `quiet`, or `off`. A 5-second clip takes about 20 s.
+- `src/attach.rs`: attachments people send. An `m.image`, `m.video` or
+  `m.file` is downloaded (decrypted) to the room's `media/<event id>.<ext>`
+  and handled as the text message `🖼️ [afbeelding `<name>` bewaard als
+  `<path>`]` (🎞️ video, 📎 bestand) plus its caption, so a run with file
+  tools can open it (Claude Code's Read shows images to the model). Not
+  useful in `run_as` or agent-platform rooms, which cannot read the file.
 - `src/file.rs`: the MCP tool `file(path, caption?, thread?, room?)` posts
   any file from the lab, end-to-end encrypted and only to encrypted rooms,
   up to the homeserver's 20 MB. Images (by content), audio and video (by

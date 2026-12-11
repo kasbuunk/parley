@@ -41,6 +41,7 @@
 mod access;
 mod agent;
 mod ask;
+mod attach;
 mod breaker;
 mod cgroup;
 mod clients;
@@ -92,6 +93,7 @@ use matrix_sdk::{
         events::reaction::{OriginalSyncReactionEvent, ReactionEventContent},
         events::relation::{Annotation, Thread},
         events::room::{
+            MediaSource,
             member::StrippedRoomMemberEvent,
             message::{
                 AudioMessageEventContent, MessageType, OriginalSyncRoomMessageEvent, Relation,
@@ -1417,8 +1419,35 @@ async fn on_message(
     let (text, audio) = match &ev.content.msgtype {
         MessageType::Text(text) => (Some(text.body.clone()), None),
         MessageType::Audio(audio) => (None, Some(audio.clone())),
-        _ => return,
+        _ => (None, None),
     };
+    let attachment = match &ev.content.msgtype {
+        MessageType::Image(c) => Some(Attachment {
+            kind: attach::Kind::Image,
+            source: c.source.clone(),
+            mimetype: c.info.as_ref().and_then(|i| i.mimetype.clone()),
+            filename: c.filename().to_owned(),
+            caption: c.caption().map(str::to_owned),
+        }),
+        MessageType::Video(c) => Some(Attachment {
+            kind: attach::Kind::Video,
+            source: c.source.clone(),
+            mimetype: c.info.as_ref().and_then(|i| i.mimetype.clone()),
+            filename: c.filename().to_owned(),
+            caption: c.caption().map(str::to_owned),
+        }),
+        MessageType::File(c) => Some(Attachment {
+            kind: attach::Kind::File,
+            source: c.source.clone(),
+            mimetype: c.info.as_ref().and_then(|i| i.mimetype.clone()),
+            filename: c.filename().to_owned(),
+            caption: c.caption().map(str::to_owned),
+        }),
+        _ => None,
+    };
+    if text.is_none() && audio.is_none() && attachment.is_none() {
+        return;
+    }
     // A Matrix thread is its own conversation (own session); the main
     // timeline is another.
     let thread = match &ev.content.relates_to {
@@ -1463,7 +1492,23 @@ async fn on_message(
                     }
                 }
             }
-            (None, None) => return,
+            (None, None) => {
+                let Some(att) = attachment else { return };
+                println!("[{}] {}: ({:?})", room.room_id(), ev.sender, att.kind);
+                match fetch(&client, &agent, room.room_id(), &ev.event_id, &att).await {
+                    Ok(path) => (
+                        attach::body(att.kind, &att.filename, &path, att.caption.as_deref()),
+                        false,
+                        false,
+                    ),
+                    Err(e) => {
+                        eprintln!("attachment {}: {e:#}", ev.event_id);
+                        let msg = format!("_Could not save this attachment: {e:#}_");
+                        send_text(&room, msg, thread.as_ref(), Some(&reply_to)).await;
+                        return;
+                    }
+                }
+            }
         };
         let command = (!push).then(|| Command::parse(&body)).flatten();
         let wakes = command.is_none()
@@ -1546,6 +1591,41 @@ async fn on_message(
             tooling.runs.stop(room.room_id(), thread_id.as_deref());
         }
     });
+}
+
+/// An image, video or file someone sent.
+struct Attachment {
+    kind: attach::Kind,
+    source: MediaSource,
+    mimetype: Option<String>,
+    filename: String,
+    caption: Option<String>,
+}
+
+/// Download (and decrypt) attachment `att` of `event` to the room's
+/// `media/`; its path.
+async fn fetch(
+    client: &Client,
+    agent: &Agent<ClaudeCode>,
+    room: &RoomId,
+    event: &OwnedEventId,
+    att: &Attachment,
+) -> Result<PathBuf> {
+    let request = MediaRequestParameters {
+        source: att.source.clone(),
+        format: MediaFormat::File,
+    };
+    let bytes = client
+        .media()
+        .get_media_content(&request, false)
+        .await
+        .context("could not download it")?;
+    let ext = attach::extension(att.mimetype.as_deref(), &att.filename);
+    let file = agent.media_file(room, event.as_str(), &ext).await?;
+    tokio::fs::write(&file, &bytes)
+        .await
+        .with_context(|| format!("could not save {}", file.display()))?;
+    Ok(file)
 }
 
 /// The text of the voice message `event` (`audio`) in `room`: downloaded
