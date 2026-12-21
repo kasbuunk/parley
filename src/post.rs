@@ -251,9 +251,13 @@ impl Posts {
                 if room != a.here {
                     body = sign(&body, &turn.signer, &a.here_name());
                 }
+                // Another room's agent, or for a standing client (which has no
+                // turn, so no `ask`) any room's, does not react to this post.
+                let unheard = room != a.here || turn.ask.is_none();
+                let hint = if unheard { NO_RUN_HINT } else { "" };
                 let id = (turn.send)(Post { room, target, body }).await?;
                 count.fetch_add(1, Ordering::SeqCst);
-                Ok(format!("Posted ({id})."))
+                Ok(format!("Posted ({id}).{hint}"))
             }
             "file" => {
                 let send = turn
@@ -752,12 +756,20 @@ pub fn is_marker(text: &str) -> bool {
 
 // ---- the MCP server (`parley mcp`) ----
 
+/// Told after a post that no agent will react to. An agent outside parley's
+/// runs has no system prompt that explains it, and waited for an answer that
+/// never came (21 Dec).
+const NO_RUN_HINT: &str = " People see it, but no agent reacts to it: the bot's own messages \
+    start no run. If that room's agent should answer or act, also call `schedule` with that \
+    `room`, `in: \"1m\"`, a self-contained `prompt`, and as `thread` the thread's root event ID \
+    (this post's own ID if it is in the main timeline).";
+
 fn tools() -> Value {
     let room = json!({"type": "string", "description": "Omit for this room; or a room's name or ID from `rooms`."});
     json!([
         {
             "name": "post",
-            "description": "Post a Markdown message to a Matrix room. By default it goes to the conversation this turn answers (its thread, or the main timeline). Returns the new event's ID.",
+            "description": "Post a Markdown message to a Matrix room. By default it goes to the conversation this turn answers (its thread, or the main timeline). It only informs people: no room's agent reacts to a post, so to ask an agent something, use `schedule` in its room. Returns the new event's ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -820,7 +832,7 @@ fn tools() -> Value {
         },
         {
             "name": "schedule",
-            "description": "Plan a run for later, once or repeatedly. When it fires, an agent run starts in that room and thread with `prompt` as its message (with the previous run's handoff), as if someone had sent it; the run lasts one turn, like any other. Say when with exactly one of: `at` or `in` (once), `every` (repeatedly; optionally starting at `at`/`in`), or `cron`. Use it to follow up later, to check something periodically, or to continue long work in steps (leave state with `handoff`).",
+            "description": "Start an agent run in a room: soon (`in: \"1m\"`), later, or repeatedly. This is how to ask another room's agent something or hand it work. When it fires, an agent run starts in that room and thread with `prompt` as its message (with the previous run's handoff), as if someone had sent it; the run lasts one turn, like any other. Say when with exactly one of: `at` or `in` (once), `every` (repeatedly; optionally starting at `at`/`in`), or `cron`. Use it to follow up later, to check something periodically, or to continue long work in steps (leave state with `handoff`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1400,7 +1412,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            "Posted ($new)."
+            // This turn has no `ask`, like a standing client.
+            format!("Posted ($new).{NO_RUN_HINT}")
         );
         let e = call("post", json!({"body": "x", "thread": "nope"}))
             .await
