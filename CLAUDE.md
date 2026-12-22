@@ -98,7 +98,12 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   uses; built next to `parley` by the flake), and then handled as the
   text message `🎤 <transcript>`. `voice` in room.toml: `reply` (default:
   the transcript is also posted as a reply, where the answer will come),
-  `quiet`, or `off`. A 5-second clip takes about 20 s.
+  `quiet`, or `off`. A 5-second clip takes about 20 s, 3 minutes of speech
+  several minutes on a busy lab. So the message gets a 👂 at once, the text
+  so far is in `media/<event id>.txt`, and a clip of 20 s or more is in the
+  transcript as "being written out" with that path, for turns that run
+  meanwhile. Other languages than Dutch and English are kept only for
+  clips with 10 s of speech or more, when the detection is sure.
 - `src/attach.rs`: attachments people send. An `m.image`, `m.video` or
   `m.file` is downloaded (decrypted) to the room's `media/<event id>.<ext>`
   and handled as the text message `🖼️ [afbeelding `<name>` bewaard als

@@ -1482,7 +1482,25 @@ async fn on_message(
                     return;
                 }
                 println!("[{}] {}: (voice message)", room.room_id(), ev.sender);
-                match hear(&client, &agent, room.room_id(), &ev.event_id, &audio).await {
+                // Show at once that it came in: writing it out can take minutes.
+                let ear = Annotation::new(reply_to.clone(), "👂".into());
+                if let Err(e) = room.send(ReactionEventContent::new(ear)).await {
+                    eprintln!("could not mark voice message {}: {e}", ev.event_id);
+                }
+                let typing = Typing::start(&room);
+                let heard = hear(
+                    &client,
+                    &agent,
+                    room.room_id(),
+                    &ev,
+                    &audio,
+                    thread.as_ref(),
+                    mentioned,
+                )
+                .await;
+                drop(typing);
+                let _ = room.typing_notice(false).await;
+                match heard {
                     Ok(text) => (voice::heard(&text), false, mode == voice::Voice::Reply),
                     Err(e) => {
                         eprintln!("voice message {}: {e:#}", ev.event_id);
@@ -1629,14 +1647,19 @@ async fn fetch(
 }
 
 /// The text of the voice message `event` (`audio`) in `room`: downloaded
-/// (and decrypted) to the room's `media/`, then transcribed.
+/// (and decrypted) to the room's `media/`, then transcribed. Meanwhile a
+/// long one is in the transcript as [`voice::pending`], in the thread
+/// (`thread`, or the new one it will be answered in).
 async fn hear(
     client: &Client,
     agent: &Agent<ClaudeCode>,
     room: &RoomId,
-    event: &OwnedEventId,
+    ev: &OriginalSyncRoomMessageEvent,
     audio: &AudioMessageEventContent,
+    thread: Option<&OwnedEventId>,
+    mentioned: bool,
 ) -> Result<String> {
+    let event = &ev.event_id;
     let request = MediaRequestParameters {
         source: audio.source.clone(),
         format: MediaFormat::File,
@@ -1652,7 +1675,24 @@ async fn hear(
     tokio::fs::write(&file, &bytes)
         .await
         .with_context(|| format!("could not save {}", file.display()))?;
-    voice::transcribe(&voice::transcriber(), &file, voice::TIMEOUT).await
+    let partial = file.with_extension("txt");
+    let duration = audio.info.as_ref().and_then(|i| i.duration);
+    if let Some(line) = voice::pending(duration, &partial) {
+        let wakes = agent
+            .wakes(room, thread.map(|t| t.as_str()), "", mentioned)
+            .await;
+        let thread = match thread {
+            None if wakes && agent.starts_threads(room).await => Some(event),
+            t => t,
+        };
+        if let Err(e) = agent
+            .record(room, thread.map(|t| t.as_str()), ev.sender.as_str(), &line)
+            .await
+        {
+            eprintln!("could not write transcript: {e}");
+        }
+    }
+    voice::transcribe(&voice::transcriber(), &file, &partial, voice::TIMEOUT).await
 }
 
 /// A `!` command: handled by parley itself, without an agent.
