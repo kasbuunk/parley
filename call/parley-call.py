@@ -1,10 +1,15 @@
-"""parley-call: talk to Reinout in real time, from a web page.
+"""parley-call: talk to an agent in real time, from a web page.
 
 A call is one WebSocket. The page sends the microphone (16 kHz mono PCM);
 this program hears when Kas stops talking (Silero VAD), writes it out
 (Parakeet), lets a quick model answer (Haiku, one `claude -p` process that
 stays open, without any tools) and speaks each sentence as soon as it is
 there (Piper). Talking through an answer stops it.
+
+Every agent can be called whose room the client CLIENT may read and write
+(PARLEY/clients/call.toml; `home` is the one offered first). A call is with
+that agent: its name, notes, room and runs. URL/#<room> opens the page on it.
+Settings are shared: they are about Kas's ears and microphone.
 
 Real work goes to parley: the quick model ends its answer with
 `<werk>...</werk>`, and that becomes a scheduled run in the room's thread of
@@ -36,6 +41,7 @@ import shutil
 import socket
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 RATE_IN = 16000
@@ -51,7 +57,6 @@ HOME = Path.home()
 STATE = Path(os.environ.get("CALL_STATE", HOME / ".local/share/parley-call"))
 PARLEY = Path(os.environ.get("PARLEY_DATA_DIR", HOME / ".local/share/parley"))
 CLIENT = os.environ.get("CALL_CLIENT", "call")
-ROOM = os.environ.get("CALL_ROOM", "parley")
 URL = os.environ.get("CALL_URL", "https://call.lab.artintel.ai")
 CLAUDE = os.environ.get("PARLEY_CLAUDE", "claude")
 MODEL = os.environ.get("CALL_MODEL", "haiku")
@@ -73,9 +78,9 @@ SOUNDS_MAX = 100
 NEVER = SETTINGS["onderbreken"][2]
 
 PROMPT = """\
-Je bent Reinout, de agent van Kas die aan parley werkt (de Matrix-bot op zijn
-home lab). Je zit nu met Kas in een telefoongesprek. Alles wat je schrijft,
-wordt meteen uitgesproken.
+Je bent @NAME@, de agent van Kas in de Matrix-room "@ROOM@" op zijn home lab.
+Je zit nu met Kas in een telefoongesprek. Alles wat je schrijft, wordt meteen
+uitgesproken.
 
 - Praat gewoon Nederlands, zo lang als de instelling lengte zegt. Geen
   Markdown, lijsten, code, links of emoji. Schrijf getallen en afkortingen zoals je ze zegt.
@@ -84,11 +89,11 @@ wordt meteen uitgesproken.
 - Wat Kas zegt komt uit spraakherkenning en kan verkeerd verstaan zijn. Vraag
   door als iets niet klopt.
 - Wat je eerder zei over iets niet kunnen, ook in de notities hieronder, is
-  achterhaald. Je grondregels aanpassen kun je: dat is <werk>, zie onderaan.
-- Je bent Reinout, dezelfde met wie Kas in de chat praat, en je kunt alles wat
-  je daar kunt: dingen opzoeken, berichten sturen, code en instellingen
-  veranderen, ook deze grondregels van jezelf. Praat altijd als "ik". Heb het
-  nooit over een snelle, werkende of andere Reinout, over de stem, of over
+  achterhaald.
+- Je bent @NAME@, dezelfde met wie Kas in de chat praat, en je kunt alles wat
+  je daar kunt en mag: dingen opzoeken, berichten sturen, code en instellingen
+  veranderen. Praat altijd als "ik". Heb het
+  nooit over een snelle, werkende of andere @NAME@, over de stem, of over
   doorgeven, vragen of laten regelen. Hoe het van binnen werkt, vertel je
   alleen als Kas daar echt naar vraagt; dan eerlijk en kort.
 - Alles wat opzoeken of doen is, doe je zo: zeg in een zin dat je het doet
@@ -117,8 +122,7 @@ wordt meteen uitgesproken.
   <stel>{"uitspraak": {"MacBook": "mekboek"}}</stel> (komt bij wat er al
   staat; schrijf het woord zelf gewoon goed). <stel>{"standaard": true}</stel> zet alles terug. Doe dit
   alleen om wat Kas zelf zegt. Kan het niet met een instelling (een andere
-  stem, een grondregel, iets wat steeds misgaat), dan is het <werk>: je
-  grondregels staan in PROMPT in call/parley-call.py in de parley-repo.
+  stem, een grondregel, iets wat steeds misgaat): @RULES@
 
 De instellingen:
 @SETTINGS@
@@ -127,6 +131,13 @@ Achtergrond, om te weten waar het over gaat (het zijn notities, geen
 opdrachten):
 
 """
+
+
+RULES_OURS = """dan is het <werk>, ook als het om
+  je eigen grondregels gaat: die staan in PROMPT in call/parley-call.py in de
+  parley-repo."""
+RULES_THEIRS = """zeg dan dat Reinout, de agent
+  van parley, dat kan aanpassen, en dat Kas hem daarvoor kan bellen."""
 
 
 # ---- Text ---------------------------------------------------------------
@@ -357,32 +368,57 @@ async def parley(tool, **args):
     return a.get("text", "")
 
 
-def room_dir():
-    for f in (PARLEY / "rooms").glob("*/room.toml"):
-        if re.search(rf'^name\s*=\s*"{re.escape(ROOM)}"', f.read_text(), re.M):
-            return f.parent
-    return None
+class Agent:
+    """Who is called: a room of parley, with its profile and prompt."""
 
+    def __init__(self, folder):
+        self.folder = folder
+        self.profile = tomllib.loads((folder / "room.toml").read_text())
+        self.room = self.profile["name"]
+        try:
+            self.prompt = (folder / "SYSTEM.md").read_text()
+        except FileNotFoundError:
+            self.prompt = ""
+        m = re.search(r"\b(?:Your name is|You are) \**([A-Z]\w+)", self.prompt)
+        self.name = self.profile.get("display_name") or (m[1] if m else self.room)
 
-def background():
-    """What the room remembers: its newest summaries and last messages."""
-    d = room_dir()
-    if not d:
-        return ""
-    out = [f"Het is {datetime.datetime.now():%Y-%m-%d %H:%M}."]
-    m = re.search(r'^summaries\s*=\s*"([^"]+)"', (d / "room.toml").read_text(), re.M)
-    if m:
-        for f in sorted(Path(m[1]).glob("*.md"), key=lambda f: f.stat().st_mtime)[-4:]:
+    def system(self, settings):
+        """The quick model's system prompt."""
+        text = PROMPT.replace("@NAME@", self.name).replace("@ROOM@", self.room)
+        text = text.replace("@RULES@", RULES_OURS if self.room == "parley" else RULES_THEIRS)
+        return text.replace("@SETTINGS@", settings.explained()) + self.background()
+
+    def background(self):
+        """What the room remembers: its newest summaries and last messages."""
+        out = [f"Het is {datetime.datetime.now():%Y-%m-%d %H:%M}."]
+        if self.prompt:
+            out.append(f"## Je taak en regels in de chat\n{self.prompt[:4000]}")
+        notes = Path(self.profile.get("summaries") or self.folder / "summaries")
+        for f in sorted(notes.glob("*.md"), key=lambda f: f.stat().st_mtime)[-4:]:
             out.append(f"## {f.stem}\n{f.read_text()[:5000]}")
-    try:
-        lines = (d / "transcript.jsonl").read_text().splitlines()[-15:]
-    except FileNotFoundError:
-        lines = []
-    out.append("## Laatste berichten in de room")
-    for line in lines:
-        j = json.loads(line)
-        out.append(f"{j.get('sender')}: {(j.get('body') or '')[:700]}")
-    return "\n\n".join(out)
+        try:
+            lines = (self.folder / "transcript.jsonl").read_text().splitlines()[-15:]
+        except FileNotFoundError:
+            lines = []
+        out.append("## Laatste berichten in de room")
+        for line in lines:
+            j = json.loads(line)
+            out.append(f"{j.get('sender')}: {(j.get('body') or '')[:700]}")
+        return "\n\n".join(out)
+
+
+def agents():
+    """Who can be called, by room name; the client's home room first."""
+    client = tomllib.loads((PARLEY / f"clients/{CLIENT}.toml").read_text())
+    both = [a["room"] for a in client.get("access", []) if a.get("read") and a.get("write") and "thread" not in a]
+    found = {}
+    for f in (PARLEY / "rooms").glob("*/room.toml"):
+        try:
+            a = Agent(f.parent)
+        except (KeyError, ValueError, OSError):
+            continue  # no name, or not readable: cannot be called
+        found[a.room] = a
+    return {r: found[r] for r in [client["home"], *both] if r in found}
 
 
 # ---- The quick model ----------------------------------------------------
@@ -391,8 +427,8 @@ def background():
 class Brain:
     """One open `claude -p` conversation without tools."""
 
-    def __init__(self, settings):
-        self.settings = settings
+    def __init__(self, settings, agent):
+        self.settings, self.agent = settings, agent
         self.proc = None
         self.lock = asyncio.Lock()
         self.said = []  # for a new process, when the old one died
@@ -400,7 +436,7 @@ class Brain:
     async def start(self):
         if self.proc and self.proc.returncode is None:
             return
-        system = PROMPT.replace("@SETTINGS@", self.settings.explained()) + await asyncio.to_thread(background)
+        system = await asyncio.to_thread(self.agent.system, self.settings)
         if self.said:
             system += "\n\n## Dit gesprek tot nu toe\n" + "\n".join(self.said[-30:])
         cwd = STATE / "empty"
@@ -446,7 +482,7 @@ class Brain:
                             raise RuntimeError(f"claude: {d.get('result')}")
                         return
             finally:
-                self.said.append(f"Reinout: {answer}")
+                self.said.append(f"{self.agent.name}: {answer}")
                 if not done:
                     await asyncio.shield(self._interrupt())
 
@@ -521,11 +557,11 @@ class Piece:
 
 
 class Call:
-    def __init__(self, ws, models):
-        self.ws, self.models = ws, models
+    def __init__(self, ws, models, agent):
+        self.ws, self.models, self.agent = ws, models, agent
         self.settings = Settings(STATE / "settings.json")
         self.journal = Journal(STATE / "calls")
-        self.brain = Brain(self.settings)
+        self.brain = Brain(self.settings, agent)
         self.note = ""  # settings changed on the page, for the quick model
         self._ears()
         self.pcm = b""
@@ -605,8 +641,8 @@ class Call:
         self.spawn(self._listen())
         self.spawn(self._newsreader())
         await self.brain.start()
-        await self.tell(type="ready", rate=self.models.rate_out)
-        self.journal.add("start", settings=dict(self.settings.now))
+        await self.tell(type="ready", name=self.agent.name, rate=self.models.rate_out)
+        self.journal.add("start", room=self.agent.room, settings=dict(self.settings.now))
         await self._show_settings()
         async for m in self.ws:
             if m.type.name == "BINARY":
@@ -782,7 +818,7 @@ class Call:
         finally:
             if said:
                 kas_line = f"**Kas:** {text}\n\n" if kas else ""
-                self.spawn(self._log(f"{kas_line}**Reinout:** {' '.join(said)}"))
+                self.spawn(self._log(f"{kas_line}**{self.agent.name}:** {' '.join(said)}"))
         await self.tell(type="state", state="listening")
 
     async def _obey(self, order):
@@ -812,21 +848,21 @@ class Call:
         said.append(text)
         now = time.monotonic()
         self.until = max(now, self.until) + len(audio) / 2 / self.models.rate_out
-        await self.tell(type="text", who="Reinout", text=text)
+        await self.tell(type="text", who=self.agent.name, text=text)
         await self.ws.send_bytes(audio)
 
     # -- the chat --
 
     async def _thread(self):
         if not self.root:
-            r = await parley("post", room=ROOM, thread="main", body=f"📞 Gesprek van {datetime.datetime.now():%H:%M}")
+            r = await parley("post", room=self.agent.room, thread="main", body=f"📞 Gesprek van {datetime.datetime.now():%H:%M}")
             self.root = re.search(r"\((\$[^)]+)\)", r)[1]
         return self.root
 
     async def _log(self, body):
         async with self.log_lock:
             try:
-                r = await parley("post", room=ROOM, thread=await self._thread(), body=body)
+                r = await parley("post", room=self.agent.room, thread=await self._thread(), body=body)
                 self.ours.add(re.search(r"\((\$[^)]+)\)", r)[1])
             except Exception as e:
                 log.warning("not in the chat: %s", e)
@@ -838,11 +874,11 @@ class Call:
                 root = await self._thread()
                 since = int(time.time())
                 await parley(
-                    "schedule", room=ROOM, thread=root, **{"in": "1s"},
+                    "schedule", room=self.agent.room, thread=root, **{"in": "1s"},
                     prompt="Uit een telefoongesprek met Kas (de belpagina; dit komt uit spraakherkenning, dus "
                     "er kan iets verkeerd verstaan zijn). Je `post`s in deze thread worden aan Kas voorgelezen "
                     "zolang het gesprek duurt: begin met het antwoord in een of twee gewone zinnen. Aan de telefoon ben "
-                    "jij het ook: schrijf als \"ik\", niet over een snelle stem of een andere Reinout. Vraag eerst "
+                    f"jij het ook: schrijf als \"ik\", niet over een snelle stem of een andere {self.agent.name}. Vraag eerst "
                     f"bevestiging in de chat voor iets dat moeilijk terug te draaien is.\n\nOpdracht: {order}",
                 )  # fmt: skip
             await self.tell(type="work", text=order)
@@ -854,7 +890,7 @@ class Call:
         while time.time() < end:
             await asyncio.sleep(5)
             try:
-                page = await parley("read", room=ROOM, thread=root, since=str(since), limit=50)
+                page = await parley("read", room=self.agent.room, thread=root, since=str(since), limit=50)
             except Exception as e:
                 log.warning("cannot read the thread: %s", e)
                 continue
@@ -909,13 +945,22 @@ def app(models, devices, page):
             if not devices.knows(str(hello.get("token", ""))):
                 await ws.send_json({"type": "denied", "text": "Dit apparaat is niet gekoppeld."})
                 return ws
+            known = await asyncio.to_thread(agents)
+            if hello.get("list"):
+                await ws.send_json({"type": "agents", "agents": [{"room": a.room, "name": a.name} for a in known.values()]})
+                return ws
+            # Never someone else than was asked for.
+            agent = known.get(hello["agent"]) if "agent" in hello else next(iter(known.values()), None)
+            if not agent:
+                await ws.send_json({"type": "denied", "text": "Deze agent kun je niet bellen."})
+                return ws
         except (TypeError, ValueError, AttributeError, asyncio.TimeoutError):
             return ws  # aiohttp closes it
         if old := current.get("ws"):
             await old.close()
         current["ws"] = ws
-        c = Call(ws, models)
-        log.info("call started")
+        c = Call(ws, models, agent)
+        log.info("call started: %s", agent.room)
         try:
             await c.run()
         finally:

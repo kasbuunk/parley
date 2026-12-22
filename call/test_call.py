@@ -16,6 +16,16 @@ os.environ["CALL_STATE"] = str(TMP / "state")
 os.environ["PARLEY_DATA_DIR"] = str(TMP / "parley")
 os.environ["PARLEY_CLAUDE"] = str(TMP / "claude")
 os.environ["CALL_URL"] = "http://call.test"
+for room, name in (("parley", "Reinout"), ("nixos", "Wouter"), ("vz", "Paul")):
+    d = TMP / "parley/rooms" / f"!{room}"
+    d.mkdir(parents=True)
+    (d / "room.toml").write_text(f'name = "{room}"\n')
+    (d / "SYSTEM.md").write_text(f"Your name is {name}. Answer to it.")
+    (d / "transcript.jsonl").write_text(json.dumps({"sender": "kas", "body": f"over {room}"}) + "\n")
+(TMP / "parley/clients").mkdir()
+(TMP / "parley/clients/call.toml").write_text(
+    'home = "parley"\ntoken = "ab"\n[[access]]\nroom = "nixos"\nread = true\nwrite = true\n[[access]]\nroom = "vz"\nread = true\n'
+)
 spec = importlib.util.spec_from_file_location("call", Path(__file__).with_name("parley-call.py"))
 call = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(call)
@@ -82,6 +92,18 @@ class Text(unittest.TestCase):
         same = "De Rijn is een rivier, en hij is rijk. Reinout ook."
         self.assertEqual(call.names(same), same)
         self.assertEqual(call.names("Dat kan Parlay toch?"), "Dat kan parley toch?")
+
+
+class Who(unittest.TestCase):
+    def test_each_agent_has_its_own_prompt(self):
+        s = call.Settings(TMP / "w" / "settings.json")
+        ours, theirs = (call.agents()[r].system(s) for r in ("parley", "nixos"))
+        self.assertIn("Je bent Wouter", theirs)
+        self.assertIn("over nixos", theirs)
+        self.assertNotIn("over parley", theirs)
+        self.assertIn("staan in PROMPT", ours)
+        self.assertNotIn("staan in PROMPT", theirs)
+        self.assertNotRegex(ours + theirs, "@[A-Z]+@")
 
 
 class Tuning(unittest.TestCase):
@@ -158,9 +180,9 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         y = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.int16)
         return y.tobytes()
 
-    async def dial(self):
+    async def dial(self, **more):
         ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
-        await ws.send_json({"token": self.devices.enroll(self.devices.code())})
+        await ws.send_json({"token": self.devices.enroll(self.devices.code()), **more})
         self.assertEqual((await ws.receive_json(timeout=20))["type"], "ready")
         return ws
 
@@ -198,6 +220,27 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(orders[0]["thread"], "$x")
         await ws.close()
 
+    async def test_another_agent_is_called_in_its_own_room(self):
+        ws = await self.dial(agent="nixos")
+        await self.send(ws, self.spoken("Kun je mij goed verstaan?") + bytes(32000 * 2))
+        got = await self.until(ws, lambda m: m["type"] == "work")
+        self.assertIn("Wouter", [m.get("who") for m in got])
+        self.assertEqual({a["room"] for _, a in self.calls}, {"nixos"})
+        await ws.close()
+
+    async def test_only_agents_it_may_reach_can_be_called(self):
+        token = self.devices.enroll(self.devices.code())
+        for hello, want in (
+            ({"list": True}, {"type": "agents", "agents": [{"room": "parley", "name": "Reinout"}, {"room": "nixos", "name": "Wouter"}]}),
+            ({"agent": "vz"}, {"type": "denied", "text": "Deze agent kun je niet bellen."}),
+        ):
+            ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
+            await ws.send_json({"token": token, **hello})
+            self.assertEqual(await ws.receive_json(), want)
+        ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
+        await ws.send_json({"token": "guess", "list": True})
+        self.assertEqual((await ws.receive_json())["type"], "denied")
+
     async def test_talking_stops_the_answer(self):
         ws = await self.dial()
         await self.send(ws, self.spoken("Vertel mij een lang verhaal.") + bytes(32000 * 2))
@@ -217,7 +260,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
 
             send_bytes = send_json
 
-        c = call.Call(Ws(), self.models)
+        c = call.Call(Ws(), self.models, call.agents()["parley"])
         started = asyncio.Event()
 
         async def ask(text):
@@ -257,7 +300,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         await ws.close()
 
     async def test_it_is_told_what_it_really_changed(self):
-        c = call.Call(None, self.models)
+        c = call.Call(None, self.models, call.agents()["parley"])
 
         async def shown():
             pass

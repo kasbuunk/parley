@@ -161,9 +161,13 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
 - `call/`: talking in real time, a program of its own (`parley-call`, Python;
   its header says how it works) with its own unit
   (`~/.config/nixos/modules/parley-call.nix`), at
-  `https://call.lab.artintel.ai`. A web page, Silero VAD, Parakeet, an open
+  `https://call.lab.artintel.ai`. Every agent whose room is in
+  `clients/call.toml` with read and write can be called, each with its own
+  name, notes and room (`…/#nixos` opens on Wouter); not vz and koekoek,
+  where others would read the call. A new grant there needs a parley
+  restart. A web page, Silero VAD, Parakeet, an open
   Haiku conversation without tools, and Piper. Real work becomes a
-  `schedule` in this room, through the standing client `call`; its posts are
+  `schedule` in that agent's room, through the standing client `call`; its posts are
   read out in the call. How it feels (pause, tempo, length, barge-in, noise,
   style: `SETTINGS`) is tuned live, by voice or on the page, and kept in
   `~/.local/share/parley-call/settings.json`; `calls/*.jsonl` there has each

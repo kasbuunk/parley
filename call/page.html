@@ -2,8 +2,7 @@
 <html lang="nl">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<title>Bel Reinout</title>
+<title>Bellen</title>
 <style>
   :root { color-scheme: light dark; --bg:#f6f5f2; --fg:#1d1d1b; --dim:#74726c; --go:#2c7a4b; --stop:#b3392f; --mine:#e6e3db }
   @media (prefers-color-scheme: dark) { :root { --bg:#171716; --fg:#efede7; --dim:#98958d; --mine:#2b2a27 } }
@@ -19,6 +18,14 @@
   button { font:600 20px system-ui, sans-serif; color:#fff; background:var(--go); border:0; border-radius:999px; padding:18px 44px }
   button.on { background:var(--stop) }
   .small { font-size:15px; font-weight:500; padding:11px 16px; background:var(--mine); color:var(--fg) }
+  #who { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin:0 auto 18px; max-width:30rem; padding:0; border:0 }
+  #who label { cursor:pointer }
+  #who input { position:absolute; opacity:0 }
+  #who span { display:block; padding:9px 16px; border-radius:14px; background:var(--mine); line-height:1.25 }
+  #who small { display:block; color:var(--dim); font-size:13px }
+  #who :checked + span { background:var(--go); color:#fff }
+  #who :checked + span small { color:#fff }
+  #who :focus-visible + span { outline:3px solid var(--dim); outline-offset:2px }
   #live { display:flex; gap:8px; justify-content:center; margin-top:14px }
   #tune { max-width:26rem; margin:16px auto 0; text-align:left; font-size:15px; max-height:45dvh; overflow-y:auto }
   #tune label { display:block; margin-bottom:12px }
@@ -30,7 +37,7 @@
   [hidden] { display:none !important }
 </style>
 <div id="log" aria-live="polite"></div>
-<footer><div id="state" role="status">Klaar om te bellen</div><button id="btn">Bel Reinout</button>
+<footer><div id="state" role="status">Klaar om te bellen</div><fieldset id="who" aria-label="Wie wil je bellen?" hidden></fieldset><button id="btn">Bellen</button>
 <div id="live" hidden>
   <button class="small" id="hush">Stil</button>
   <button class="small" id="mark">Ging niet goed</button>
@@ -43,8 +50,37 @@
 <script>
 const $ = id => document.getElementById(id);
 const store = { get: () => localStorage.getItem("token"), set: t => localStorage.setItem("token", t) };
-const STATES = { listening: "Ik luister", thinking: "Even denken…", speaking: "Reinout praat" };
-let call = null;
+const STATES = { listening: "Ik luister", thinking: "Even denken…", speaking: "" };
+let call = null, agents = [], who = null;
+
+// Who can be called; `who` is the room in the link, or the last one called.
+function choose(room) {
+  who = agents.find(a => a.room === room) || agents[0] || null;
+  $("who").replaceChildren(...agents.map(a => {
+    const l = document.createElement("label"), i = document.createElement("input"), s = document.createElement("span"), r = document.createElement("small");
+    i.type = "radio"; i.name = "who"; i.checked = a === who;
+    i.onchange = () => { who = a; localStorage.setItem("who", a.room); idle(); };
+    r.textContent = a.room; s.append(a.name, r); l.append(i, s);
+    return l;
+  }));
+  idle();
+}
+function idle() {
+  $("who").hidden = !!call || agents.length < 2;
+  if (!call) { $("btn").textContent = who ? "Bel " + who.name : "Bellen"; document.title = $("btn").textContent; }
+}
+function load() {
+  if (!store.get()) return;
+  const ws = socket({ token: store.get(), list: true });
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === "agents") { agents = m.agents; choose(wanted() || localStorage.getItem("who")); }
+    else if (m.type === "denied") state(m.text);
+  };
+  ws.onerror = () => state("Geen verbinding met het lab");
+}
+const wanted = () => { try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; } };
+onhashchange = () => !call && agents.length && choose(wanted());
 
 const num = (x, n = 1) => x.toFixed(n).replace(".", ",");
 const SLIDERS = {
@@ -111,8 +147,8 @@ const WORKLET = `registerProcessor("mic", class extends AudioWorkletProcessor {
 })`;
 
 async function start() {
-  const c = call = { sources: new Set(), at: 0, rate: 22050 };
-  $("btn").textContent = "Ophangen"; $("btn").className = "on"; state("Verbinden…");
+  const c = call = { who, sources: new Set(), at: 0, rate: 22050 };
+  $("btn").textContent = "Ophangen"; $("btn").className = "on"; state("Verbinden…"); idle();
   try {
     // Made inside the tap: iOS only plays sound from a context started there.
     c.ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -122,12 +158,12 @@ async function start() {
   } catch (e) { if (call === c) stop("Geen microfoon: " + e.message); return; }
   if (call !== c) { release(c); return; }
   navigator.wakeLock?.request("screen").then(l => call === c ? c.lock = l : l.release(), () => {});
-  const ws = c.ws = socket({ token: store.get() || "" });
+  const ws = c.ws = socket({ token: store.get() || "", ...(c.who && { agent: c.who.room }) });
   ws.onmessage = e => {
     if (typeof e.data !== "string") return play(c, e.data);
     const m = JSON.parse(e.data);
     if (m.type === "ready") {
-      c.rate = m.rate;
+      c.rate = m.rate; c.name = m.name;
       c.node = new AudioWorkletNode(c.ctx, "mic");
       c.node.port.onmessage = p => ws.readyState === 1 && ws.send(p.data);
       c.ctx.createMediaStreamSource(c.mic).connect(c.node);
@@ -152,7 +188,7 @@ function play(c, data) {
   for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
   const s = c.ctx.createBufferSource(); s.buffer = buf; s.connect(c.ctx.destination);
   c.at = Math.max(c.ctx.currentTime + 0.03, c.at); s.start(c.at); c.at += buf.duration;
-  c.sources.add(s); state(STATES.speaking);
+  c.sources.add(s); state(c.name + " praat");
   s.onended = () => { c.sources.delete(s); if (call === c && !c.sources.size) state(STATES[c.state] || STATES.listening); };
 }
 
@@ -162,7 +198,8 @@ function release(c) {
 function stop(why) {
   const c = call; call = null; if (c) release(c);
   $("live").hidden = $("tune").hidden = true; $("more").setAttribute("aria-expanded", false);
-  $("btn").textContent = "Bel Reinout"; $("btn").className = ""; state(why || "Opgehangen");
+  $("btn").className = ""; idle(); state(why || "Opgehangen");
+  if (!agents.length) load();
 }
 $("btn").onclick = () => call ? stop() : start();
 
@@ -173,9 +210,9 @@ if (code) {
   const ws = socket({ enroll: code });
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.token) { store.set(m.token); state("Gekoppeld. Je kunt bellen."); } else state(m.text);
+    if (m.token) { store.set(m.token); state("Gekoppeld. Je kunt bellen."); load(); } else state(m.text);
   };
   ws.onerror = () => state("Koppelen mislukt: geen verbinding");
-}
+} else load();
 </script>
 </html>
