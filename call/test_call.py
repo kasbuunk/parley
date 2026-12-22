@@ -26,6 +26,10 @@ for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "user":
         q = m["message"]["content"]
+        if "sneller" in q:
+            print(json.dumps({"type": "stream_event", "event": {"delta": {"text": '<stel>{"tempo": 1.5}</stel>Ik praat nu sneller.'}}}), flush=True)
+            print(json.dumps({"type": "result", "result": ""}), flush=True)
+            continue
         words = ("Goed gehoord, dank je. <we", "rk>zoek dit op</werk>") if "werk" not in q else ("Klaar is het.",)
         for t in words:
             print(json.dumps({"type": "stream_event", "event": {"delta": {"text": t}}}), flush=True)
@@ -65,6 +69,23 @@ class Text(unittest.TestCase):
         self.assertEqual(call.posts_in(page), [("$b", "@agent:x", "Een\n\n--- twee")])
 
 
+class Tuning(unittest.TestCase):
+    def test_settings_stay_within_limits_and_are_kept(self):
+        path = TMP / "s" / "settings.json"
+        s = call.Settings(path)
+        got = s.change({"tempo": 9, "pauze": "x", "lengte": 2.0, "drempel": float("nan"), "rm": 1, "stijl": "zeg\n je"})
+        self.assertEqual(got, {"tempo": 1.8, "lengte": 2, "stijl": "zeg je"})
+        self.assertEqual(call.Settings(path).now, s.now)
+        self.assertEqual(s.change(["tempo"]), {})
+        s.change({"standaard": True})
+        self.assertEqual(call.Settings(path).now, call.Settings.defaults())
+
+    def test_orders_to_tune_are_not_spoken(self):
+        s = call.Speech()
+        self.assertEqual(s.feed('<stel>{"tempo": 1.2}</stel>Ik praat sneller. '), ["Ik praat sneller."])
+        self.assertEqual(s.set, ['{"tempo": 1.2}'])
+
+
 class Pairing(unittest.TestCase):
     def test_a_code_works_once_and_expires(self):
         d = call.Devices(TMP / "d" / "devices.json")
@@ -92,6 +113,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import TestClient, TestServer
 
         self.calls = []
+        (call.STATE / "settings.json").unlink(missing_ok=True)
 
         async def parley(tool, **args):
             self.calls.append((tool, args))
@@ -160,6 +182,32 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         await self.until(ws, lambda m: m["type"] == "stop")
         got = await self.until(ws, lambda m: m["type"] == "audio")
         self.assertIn("genoeg", next(m["text"] for m in got if m["type"] == "text" and m["who"] == "Kas"))
+        await ws.close()
+
+    async def test_tuning_by_voice_works_at_once(self):
+        ws = await self.dial()
+        await self.send(ws, self.spoken("Kun je wat sneller praten?") + bytes(32000 * 2))
+        got = await self.until(ws, lambda m: m["type"] == "audio")
+        self.assertIn(1.5, [m["now"]["tempo"] for m in got if m["type"] == "settings"])
+        self.assertLess(got[-1]["size"], 0.8 * len(self.models.say("Ik praat nu sneller.")))
+        self.assertTrue(any(m["type"] == "timing" for m in got))
+        await ws.close()
+
+    async def test_tuning_on_the_page(self):
+        ws = await self.dial()
+        await ws.send_str("nonsense")
+        await ws.send_json({"type": "set", "values": {"onderbreken": 1.6, "pauze": 0.4}})
+        got = await self.until(ws, lambda m: m["type"] == "settings" and m["now"]["pauze"] == 0.4)
+        self.assertEqual(got[-1]["now"]["onderbreken"], 1.6)
+        # Now an answer is not stopped by talking, only by the button.
+        await self.send(ws, self.spoken("Vertel mij een lang verhaal.") + bytes(32000))
+        await self.until(ws, lambda m: m["type"] == "audio")
+        await self.send(ws, self.spoken("Hallo daar.")[:32000])
+        await ws.send_json({"type": "mark"})
+        got = await self.until(ws, lambda m: m["type"] == "note")
+        self.assertFalse(any(m["type"] == "stop" for m in got))
+        await ws.send_json({"type": "hush"})
+        await self.until(ws, lambda m: m["type"] == "stop")
         await ws.close()
 
 

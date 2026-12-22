@@ -18,14 +18,65 @@
   #state { color:var(--dim); min-height:1.5em; margin-bottom:12px }
   button { font:600 20px system-ui, sans-serif; color:#fff; background:var(--go); border:0; border-radius:999px; padding:18px 44px }
   button.on { background:var(--stop) }
+  .small { font-size:15px; font-weight:500; padding:11px 16px; background:var(--mine); color:var(--fg) }
+  #live { display:flex; gap:8px; justify-content:center; margin-top:14px }
+  #tune { max-width:26rem; margin:16px auto 0; text-align:left; font-size:15px; max-height:45dvh; overflow-y:auto }
+  #tune label { display:block; margin-bottom:12px }
+  #tune label span { display:flex; justify-content:space-between; gap:12px }
+  #tune output { color:var(--dim) }
+  #tune input[type=range] { width:100%; height:32px; margin:0; accent-color:var(--go) }
+  #tune input[type=text] { width:100%; font:inherit; font-size:16px; padding:8px; margin-top:4px; border:1px solid var(--dim); border-radius:8px; background:var(--bg); color:var(--fg) }
+  #timing { color:var(--dim); margin:0 0 12px }
+  [hidden] { display:none !important }
 </style>
 <div id="log" aria-live="polite"></div>
-<footer><div id="state" role="status">Klaar om te bellen</div><button id="btn">Bel Reinout</button></footer>
+<footer><div id="state" role="status">Klaar om te bellen</div><button id="btn">Bel Reinout</button>
+<div id="live" hidden>
+  <button class="small" id="hush">Stil</button>
+  <button class="small" id="mark">Ging niet goed</button>
+  <button class="small" id="more" aria-expanded="false" aria-controls="tune">Afstellen</button>
+</div>
+<div id="tune" hidden><p id="timing"></p><div id="sliders"></div>
+  <label>Stijl, in je eigen woorden<input type="text" id="stijl" maxlength="500" placeholder="bijvoorbeeld: zeg eerst het antwoord"></label>
+  <button class="small" id="reset">Alles terugzetten</button></div>
+</footer>
 <script>
 const $ = id => document.getElementById(id);
 const store = { get: () => localStorage.getItem("token"), set: t => localStorage.setItem("token", t) };
 const STATES = { listening: "Ik luister", thinking: "Even denken…", speaking: "Reinout praat" };
 let call = null;
+
+const num = (x, n = 1) => x.toFixed(n).replace(".", ",");
+const SLIDERS = {
+  pauze: ["Wachten tot je uitgepraat bent", v => num(v) + " s", 0.1],
+  tempo: ["Spreektempo", v => num(v, 2) + "×", 0.05],
+  lengte: ["Antwoorden", v => ["", "kort", "gemiddeld", "uitgebreid"][v], 1],
+  onderbreken: ["Stoppen als je erdoorheen praat", v => v >= 1.6 ? "nooit" : "na " + num(v, 2) + " s", 0.05],
+  drempel: ["Achtergrondgeluid negeren", v => Math.round(v * 100) + "%", 0.05],
+};
+const send = m => call?.ws?.readyState === 1 && call.ws.send(JSON.stringify(m));
+const set = values => send({ type: "set", values });
+
+function settings({ now, spec }) {
+  for (const [k, [name, show, step]] of Object.entries(SLIDERS)) {
+    let i = $("s-" + k);
+    if (!i) {
+      const l = document.createElement("label"), top = document.createElement("span"), o = document.createElement("output");
+      i = document.createElement("input"); i.type = "range"; i.id = "s-" + k;
+      [i.min, i.max, i.step] = [spec[k][1], spec[k][2], step];
+      i.oninput = () => { o.textContent = show(+i.value); i.setAttribute("aria-valuetext", o.textContent); };
+      i.onchange = () => set({ [k]: +i.value });
+      top.append(name, o); l.append(top, i); $("sliders").append(l);
+    }
+    i.value = now[k]; i.oninput();
+  }
+  if (document.activeElement !== $("stijl")) $("stijl").value = now.stijl;
+}
+$("stijl").onchange = e => set({ stijl: e.target.value });
+$("reset").onclick = () => { $("stijl").blur(); set({ standaard: true }); };
+$("hush").onclick = () => send({ type: "hush" });
+$("mark").onclick = () => send({ type: "mark" });
+$("more").onclick = () => { const h = $("tune").hidden = !$("tune").hidden; $("more").setAttribute("aria-expanded", !h); };
 
 function line(cls, text) {
   const last = $("log").lastElementChild;
@@ -80,8 +131,12 @@ async function start() {
       c.node = new AudioWorkletNode(c.ctx, "mic");
       c.node.port.onmessage = p => ws.readyState === 1 && ws.send(p.data);
       c.ctx.createMediaStreamSource(c.mic).connect(c.node);
-      state(STATES.listening);
+      state(STATES.listening); $("live").hidden = false;
     }
+    else if (m.type === "settings") settings(m);
+    else if (m.type === "timing") $("timing").textContent =
+      `Laatste antwoord na ${num(m.wait)} s: ${num(m.pause)} wachten, ${num(m.think)} verstaan en denken, ${num(m.voice)} stem`;
+    else if (m.type === "note") line("note", m.text);
     else if (m.type === "state") { c.state = m.state; if (!(m.state === "listening" && c.sources.size)) state(STATES[m.state]); }
     else if (m.type === "text") line(m.who === "Kas" ? "kas" : "agent", m.text);
     else if (m.type === "work") line("note", "Doorgegeven: " + m.text);
@@ -106,6 +161,7 @@ function release(c) {
 }
 function stop(why) {
   const c = call; call = null; if (c) release(c);
+  $("live").hidden = $("tune").hidden = true; $("more").setAttribute("aria-expanded", false);
   $("btn").textContent = "Bel Reinout"; $("btn").className = ""; state(why || "Opgehangen");
 }
 $("btn").onclick = () => call ? stop() : start();
