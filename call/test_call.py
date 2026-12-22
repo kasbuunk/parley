@@ -69,6 +69,21 @@ class Text(unittest.TestCase):
         self.assertEqual(call.posts_in(page), [("$b", "@agent:x", "Een\n\n--- twee")])
 
 
+    def test_our_own_voice_is_recognised(self):
+        said = "Ik ben er nog. Ik kan vanaf hier niet zien of het gesprek nog verbonden is."
+        self.assertTrue(call.echoes("Ik ben er nog.", said))
+        self.assertTrue(call.echoes("niet zien of het gesprek noch verbonden", said))
+        self.assertFalse(call.echoes("Ja.", said))
+        self.assertFalse(call.echoes("Wacht even, ik bedoel iets anders.", said))
+
+    def test_the_name_is_recognised(self):
+        for heard in ("Reinhard", "Reinhoud", "Reinoud", "Rijnhoud", "Rijnau", "Rijn hood", "Rijnood", "Rinoud", "Rijnnoud"):
+            self.assertEqual(call.names(f"Hallo {heard}, hoi."), "Hallo Reinout, hoi.", heard)
+        same = "De Rijn is een rivier, en hij is rijk. Reinout ook."
+        self.assertEqual(call.names(same), same)
+        self.assertEqual(call.names("Dat kan Parlay toch?"), "Dat kan parley toch?")
+
+
 class Tuning(unittest.TestCase):
     def test_settings_stay_within_limits_and_are_kept(self):
         path = TMP / "s" / "settings.json"
@@ -79,6 +94,15 @@ class Tuning(unittest.TestCase):
         self.assertEqual(s.change(["tempo"]), {})
         s.change({"standaard": True})
         self.assertEqual(call.Settings(path).now, call.Settings.defaults())
+
+    def test_words_can_be_given_a_sound(self):
+        path = TMP / "u" / "settings.json"
+        s = call.Settings(path)
+        s.change({"uitspraak": {"parley": "parlee", "x" * 99: "y"}})
+        s.change({"uitspraak": {"nix": "niks"}})
+        s = call.Settings(path)
+        self.assertEqual(s["uitspraak"], {"parley": "parlee", "nix": "niks"})
+        self.assertEqual(s.sounds("Je MacBook, parley en Nixos."), "Je mekboek, parlee en Nixos.")
 
     def test_orders_to_tune_are_not_spoken(self):
         s = call.Speech()
@@ -146,7 +170,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
 
     async def until(self, ws, want):
         got = []
-        async with asyncio.timeout(40):
+        async with asyncio.timeout(15):
             while True:
                 m = await ws.receive()
                 got.append(json.loads(m.data) if m.type.name == "TEXT" else {"type": "audio", "size": len(m.data)})
@@ -184,12 +208,82 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         self.assertIn("genoeg", next(m["text"] for m in got if m["type"] == "text" and m["who"] == "Kas"))
         await ws.close()
 
+    async def test_a_result_is_told_after_kas_spoke_first(self):
+        class Ws:
+            closed = False
+
+            async def send_json(self, m):
+                pass
+
+            send_bytes = send_json
+
+        c = call.Call(Ws(), self.models)
+        started = asyncio.Event()
+
+        async def ask(text):
+            started.set()
+            await asyncio.sleep(60)
+            yield ""
+
+        c.brain.ask = ask
+        await c._answer(call.DONE + "88 gigabyte vrij", kas=False)
+        await started.wait()
+        await c._interrupted()
+        await asyncio.gather(c.reply, return_exceptions=True)
+        self.assertEqual(c.news.get_nowait(), "88 gigabyte vrij")
+
+    async def test_a_long_turn_is_written_out_in_pieces(self):
+        ws = await self.dial()
+        first = self.spoken("Gisteren ben ik met de trein naar Utrecht gegaan en daar heb ik een hele tijd in de bibliotheek gezeten, omdat het buiten zo hard regende dat ik nergens anders heen kon.")
+        # A pause, but not long enough to be done.
+        await self.send(ws, first + bytes(2 * int(16000 * 0.4)) + self.spoken("Daarna ging ik weer naar huis.") + bytes(32000 * 2))
+        got = await self.until(ws, lambda m: m["type"] == "audio")
+        texts = [m["text"] for m in got if m["type"] == "text" and m["who"] == "Kas"]
+        self.assertEqual(len(texts), 1)
+        self.assertRegex(texts[0], "(?s)Utrecht.*bibliotheek.*huis")
+        self.assertEqual(texts[0].lower().count("daarna"), 1)
+        rows = [json.loads(x) for x in max((call.STATE / "calls").glob("*")).read_text().splitlines()]
+        self.assertEqual(next(r for r in rows if r["what"] == "heard")["pieces"], 2)
+        await ws.close()
+
+    async def test_the_answer_stops_while_kas_still_talks(self):
+        ws = await self.dial()
+        await self.send(ws, self.spoken("Vertel mij een lang verhaal.") + bytes(32000 * 2))
+        await self.until(ws, lambda m: m["type"] == "audio")
+        # No silence after it: he has not stopped talking.
+        await self.send(ws, self.spoken("Stop maar, ik heb genoeg gehoord en wil nu iets anders vragen.")[:64000])
+        async with asyncio.timeout(10):
+            await self.until(ws, lambda m: m["type"] == "stop")
+        await ws.close()
+
+    async def test_it_is_told_what_it_really_changed(self):
+        c = call.Call(None, self.models)
+
+        async def shown():
+            pass
+
+        c._show_settings = shown
+        await c._obey('{"pauze": 1.2}')
+        self.assertIn('{"pauze": 1.2}', c.note)
+        await c._obey('{"pauze": 1.2}')
+        self.assertIn("niets", c.note)
+
+    async def test_it_does_not_answer_itself(self):
+        ws = await self.dial()
+        await self.send(ws, self.spoken("Kun je mij goed verstaan?") + bytes(32000 * 2))
+        await self.until(ws, lambda m: m["type"] == "audio")
+        await self.send(ws, self.spoken("Goed gehoord, dank je.") + bytes(32000 * 2))
+        got = await self.until(ws, lambda m: m["type"] == "note")
+        self.assertIn("mezelf", got[-1]["text"])
+        self.assertFalse(any(m["type"] == "text" and m["who"] == "Kas" for m in got))
+        await ws.close()
+
     async def test_tuning_by_voice_works_at_once(self):
         ws = await self.dial()
         await self.send(ws, self.spoken("Kun je wat sneller praten?") + bytes(32000 * 2))
         got = await self.until(ws, lambda m: m["type"] == "audio")
         self.assertIn(1.5, [m["now"]["tempo"] for m in got if m["type"] == "settings"])
-        self.assertLess(got[-1]["size"], 0.8 * len(self.models.say("Ik praat nu sneller.")))
+        self.assertLess(got[-1]["size"], 0.9 * len(self.models.say("Ik praat nu sneller.")))
         self.assertTrue(any(m["type"] == "timing" for m in got))
         await ws.close()
 

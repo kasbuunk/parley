@@ -168,7 +168,8 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   style: `SETTINGS`) is tuned live, by voice or on the page, and kept in
   `~/.local/share/parley-call/settings.json`; `calls/*.jsonl` there has each
   call's text, timings, `too_early`, `ignored` and `mark` ("Ging niet goed"):
-  read those before changing defaults. Each device needs a token: `parley-call enroll`
+  read those before changing defaults. `echo` there: it heard its own voice,
+  and stopped listening while speaking for the rest of that call. Each device needs a token: `parley-call enroll`
   prints a link that works once. Build (runs its tests, with the real speech
   models) and restart apart from parley: `nix build .#call -o
   ~/.config/parley/call`, then `sudo systemctl restart parley-call`.

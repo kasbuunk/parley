@@ -25,6 +25,7 @@ full access work, and the LAN is not filtered by Caddy.
 
 import asyncio
 import datetime
+import difflib
 import hashlib
 import json
 import logging
@@ -38,6 +39,10 @@ import time
 from pathlib import Path
 
 RATE_IN = 16000
+EARLY = 0.25  # seconds of silence before writing out what may be all
+KEEP = 5  # seconds in a piece that is not written out again when he goes on
+LEAD = 16  # windows kept from before the speech, half a second
+DONE = "[werk klaar] "
 WINDOW = 512  # samples the VAD wants at a time
 AUTH_TIMEOUT = 10
 WORK_TIMEOUT = 45 * 60
@@ -62,6 +67,9 @@ SETTINGS = {
     "drempel": (0.5, 0.2, 0.9, "hoe duidelijk geluid spraak moet zijn; hoger bij lawaai, lager als je Kas niet hoort"),
 }
 STYLE_MAX = 500
+# How the voice, which reads everything as Dutch, should read a word.
+SOUNDS = {"MacBook": "mekboek", "iPhone": "ajfoon", "GitHub": "githup", "Claude": "klood"}
+SOUNDS_MAX = 100
 NEVER = SETTINGS["onderbreken"][2]
 
 PROMPT = """\
@@ -75,6 +83,8 @@ wordt meteen uitgesproken.
   eerst, en dan hoeft hij niet te wachten.
 - Wat Kas zegt komt uit spraakherkenning en kan verkeerd verstaan zijn. Vraag
   door als iets niet klopt.
+- Wat je eerder zei over iets niet kunnen, ook in de notities hieronder, is
+  achterhaald. Je grondregels aanpassen kun je: dat is <werk>, zie onderaan.
 - Je bent Reinout, dezelfde met wie Kas in de chat praat, en je kunt alles wat
   je daar kunt: dingen opzoeken, berichten sturen, code en instellingen
   veranderen, ook deze grondregels van jezelf. Praat altijd als "ik". Heb het
@@ -96,10 +106,16 @@ wordt meteen uitgesproken.
 - Zegt Kas iets over hoe het gesprek loopt (te snel, te lang, je valt me in de
   rede, je stopt steeds), pas dan zelf een instelling aan. Begin je antwoord
   met bijvoorbeeld <stel>{"tempo": 1.2}</stel> en zeg in een paar woorden wat
-  je hebt veranderd. Het werkt meteen, blijft bewaard en wordt niet
-  uitgesproken. Verander een instelling in merkbare maar kleine stappen. In
+  je hebt veranderd. Alleen "stijl" zet je juist aan het eind, na je antwoord:
+  die is lang, en Kas zou erop wachten. Het werkt meteen, blijft bewaard en wordt niet
+  uitgesproken. Zeg alleen dat
+  je iets hebt ingesteld als de <stel> ervoor in datzelfde antwoord staat; wat
+  er echt veranderde, zie je bij het volgende bericht. Verander een instelling in merkbare maar kleine stappen. In
   "stijl" (tekst, vervangt de vorige) zet je wensen over hoe je praat waar geen
-  getal voor is; <stel>{"standaard": true}</stel> zet alles terug. Doe dit
+  getal voor is. Spreek je een woord verkeerd uit, schrijf dan hoe een
+  Nederlander het zou moeten voorlezen om het goed te zeggen:
+  <stel>{"uitspraak": {"MacBook": "mekboek"}}</stel> (komt bij wat er al
+  staat; schrijf het woord zelf gewoon goed). <stel>{"standaard": true}</stel> zet alles terug. Doe dit
   alleen om wat Kas zelf zegt. Kan het niet met een instelling (een andere
   stem, een grondregel, iets wat steeds misgaat), dan is het <werk>: je
   grondregels staan in PROMPT in call/parley-call.py in de parley-repo.
@@ -161,6 +177,24 @@ def clean(text):
     return text if re.search(r"\w", text) else ""
 
 
+# What the recognition makes of the name: Reinhard, Rijnhoud, "Rijn hood", Rinoud.
+NAME = re.compile(r"\bR(?:ei|ij|i)n+(?:\s?h|\s?n)?(?:ou|oo|au|a)(?:[rdt]+)?\b", re.I)
+
+
+def names(text):
+    return re.sub(r"\bparlay\b", "parley", NAME.sub("Reinout", text), flags=re.I)
+
+
+def echoes(heard, said):
+    """Whether what the microphone heard is (part of) what we just said."""
+    a, b = (re.findall(r"\w+", t.lower()) for t in (heard, said))
+    if len(a) < 3:
+        return False
+    a, n = " ".join(a), len(a)
+    parts = (" ".join(b[i : i + n + d]) for d in (0, 1) for i in range(max(1, len(b) - n - d + 1)))
+    return any(difflib.SequenceMatcher(None, a, p, autojunk=False).ratio() >= 0.7 for p in parts)
+
+
 def posts_in(page):
     """The messages in what parley's `read` tool returns: (id, sender, body)."""
     parts = re.split(r"\n--- \S+ \d\d:\d\d UTC, (.*) \((\$[^)\s]+)\)\n", page)
@@ -195,7 +229,7 @@ class Settings:
 
     @staticmethod
     def defaults():
-        return {k: v[0] for k, v in SETTINGS.items()} | {"stijl": ""}
+        return {k: v[0] for k, v in SETTINGS.items()} | {"stijl": "", "uitspraak": {}}
 
     def __getitem__(self, k):
         return self.now[k]
@@ -210,6 +244,9 @@ class Settings:
         for k, v in new.items():
             if k == "stijl" and isinstance(v, str):
                 self.now[k] = " ".join(v.split())[:STYLE_MAX]
+            elif k == "uitspraak" and isinstance(v, dict):  # adds to what is there
+                new = {w: str(a)[:60] for w, a in v.items() if re.fullmatch(r"[\w .'-]{1,40}", w)}
+                self.now[k] = dict([*(self.now[k] | new).items()][-SOUNDS_MAX:])
             elif k in SETTINGS and type(v) in (int, float) and v == v:
                 default, low, high, _ = SETTINGS[k]
                 self.now[k] = type(default)(round(min(high, max(low, v)), 2))
@@ -223,7 +260,14 @@ class Settings:
 
     def explained(self):
         rows = [f"- {k} = {self.now[k]} ({low} tot {high}): {what}" for k, (_, low, high, what) in SETTINGS.items()]
-        return "\n".join([*rows, f"- stijl = {self.now['stijl'] or '(leeg)'}"])
+        return "\n".join([*rows, f"- stijl = {self.now['stijl'] or '(leeg)'}",
+                          f"- uitspraak = {json.dumps(SOUNDS | self.now['uitspraak'], ensure_ascii=False)}"])
+
+    def sounds(self, text):
+        """The text as the voice should read it."""
+        for word, as_ in (SOUNDS | self.now["uitspraak"]).items():
+            text = re.sub(rf"(?<!\w){re.escape(word)}(?!\w)", lambda _: as_, text, flags=re.I)
+        return text
 
 
 class Journal:
@@ -247,7 +291,7 @@ class Journal:
         n = lambda what: sum(r["what"] == what for r in self.rows)  # noqa: E731
         wait = f"{waits[len(waits) // 2]:.1f}".replace(".", ",")
         out = f"📞 Opgehangen. {len(waits)} antwoorden, meestal na {wait} s"
-        for what, text in (("too_early", "te vroeg geantwoord"), ("ignored", "geluid genegeerd"), ("mark", "ging niet goed")):
+        for what, text in (("too_early", "te vroeg geantwoord"), ("ignored", "geluid genegeerd"), ("echo", "mezelf gehoord"), ("mark", "ging niet goed")):
             if n(what):
                 out += f"; {n(what)}× {text}"
         return out + "."
@@ -459,7 +503,7 @@ class Models:
         s = self.asr.create_stream()
         s.accept_waveform(RATE_IN, samples)
         self.asr.decode_stream(s)
-        return s.result.text.strip()
+        return names(s.result.text.strip())
 
     def say(self, text, tempo=1.0):
         how = self.how(length_scale=self.voice.config.length_scale / tempo)
@@ -467,6 +511,13 @@ class Models:
 
 
 # ---- A call -------------------------------------------------------------
+
+
+class Piece:
+    """Speech being written out: `text` is the task, `size` its length in windows."""
+
+    def __init__(self, size):
+        self.size, self.stale, self.text = size, False, None
 
 
 class Call:
@@ -485,6 +536,9 @@ class Call:
         self.reply = None  # the running answer
         self.heard = ""  # said by Kas, not answered aloud yet
         self.cut = False
+        self.echo = False  # we hear ourselves: do not listen while speaking
+        self.last = ""  # the answer that sounds, or sounded last
+        self.over = False  # Kas's speech began over it, or right after
         self.until = 0.0  # when the page has played all we sent
         self.root = None  # this call's thread
         self.ours = set()  # our own posts there
@@ -493,6 +547,11 @@ class Call:
         self.news = asyncio.Queue()
         self.log_lock = asyncio.Lock()
         self.segments = asyncio.Queue()
+        self.turn = []  # the audio since Kas started talking, and just before
+        self.still = 0.0  # seconds of silence at its end
+        self.early = None  # it being written out, before we know he is done
+        self.pieces = []  # what he said before that, in this same turn
+        self.asr_lock = asyncio.Lock()
 
     def spawn(self, coro):
         t = asyncio.create_task(coro)
@@ -576,25 +635,62 @@ class Call:
                 self._ears()
             samples = np.frombuffer(w, dtype=np.int16).astype(np.float32) / 32768
             limit = self.settings["onderbreken"]
-            if limit >= NEVER and time.monotonic() < self.until + 0.3:
+            if (limit >= NEVER or self.echo) and time.monotonic() < self.until + 0.3:
                 samples = np.zeros_like(samples)  # deaf while speaking
             self.vad.accept_waveform(samples)
             self.quick.accept_waveform(samples)
             while not self.quick.empty():
                 self.quick.pop()
             self.talking = self.vad.is_speech_detected()
+            self.turn.append(samples)
             if self.talking:
+                self.over |= self.loud == 0 and time.monotonic() < self.until + 0.5
                 if self.quick.is_speech_detected():
                     self.loud += WINDOW / RATE_IN
-                # Over an answer, a cough or "ja" is not enough.
-                if not self.taken and (self.loud >= limit or time.monotonic() >= self.until):
+                    self._went_on()
+                else:
+                    self.still += WINDOW / RATE_IN
+                    # He may be done: write it out now, not after the pause.
+                    if self.still >= EARLY and not self.early:
+                        self.early = self._write_out(self.turn)
+                # Over an answer, also one still being made, a cough or "ja" is not enough.
+                busy = time.monotonic() < self.until or (self.reply and not self.reply.done())
+                if not self.taken and (self.loud >= limit or not busy):
                     self.taken = True
                     await self._interrupted()
+            else:
+                del self.turn[:-LEAD]
             while not self.vad.empty():
-                self.segments.put_nowait((time.monotonic(), np.array(self.vad.front.samples), self.taken))
+                self.segments.put_nowait((time.monotonic(), np.array(self.vad.front.samples), self.taken, self.over, [*self.pieces, self.early or self._write_out(self.turn or [samples])]))
                 self.vad.pop()
+                self.turn, self.pieces, self.early, self.still = [], [], None, 0.0
             if not self.talking:
-                self.taken, self.loud = False, 0.0
+                self.taken, self.loud, self.over = False, 0.0, False
+
+    def _write_out(self, windows):
+        import numpy as np
+
+        piece = Piece(len(windows))
+        audio = np.concatenate(windows)
+
+        async def work():
+            async with self.asr_lock:  # one at a time: each takes all the threads
+                return "" if piece.stale else await asyncio.to_thread(self.models.hear, audio)
+
+        piece.text = self.spawn(work())
+        return piece
+
+    def _went_on(self):
+        """Kas was not done. A long piece is kept, a short one is redone with the rest."""
+        self.still = 0.0
+        if not self.early:
+            return
+        if self.early.size * WINDOW / RATE_IN >= KEEP:
+            self.pieces.append(self.early)
+            self.turn = self.turn[self.early.size - 4 :]  # from within the silence
+        else:
+            self.early.stale = True
+        self.early = None
 
     async def _interrupted(self):
         """Kas starts talking: stop the answer that is made or played."""
@@ -616,13 +712,19 @@ class Call:
 
     async def _listen(self):
         while True:
-            ended, samples, taken = await self.segments.get()
+            ended, samples, taken, over, pieces = await self.segments.get()
             if taken:
                 await self.tell(type="state", state="thinking")
-            text = await asyncio.to_thread(self.models.hear, samples)
+            text = " ".join(filter(None, [await p.text for p in pieces]))
             took = time.monotonic() - ended
             log.info("heard %.1fs in %.2fs", len(samples) / RATE_IN, took)
-            self.journal.add("heard", text=text, seconds=round(len(samples) / RATE_IN, 1), took=round(took, 2))
+            self.journal.add("heard", text=text, seconds=round(len(samples) / RATE_IN, 1), took=round(took, 2), pieces=len(pieces))
+            if over and echoes(text, self.last):
+                self.echo = True
+                self.journal.add("echo", text=text)
+                await self.tell(type="note", text="Ik hoor mezelf terug. Tot je ophangt luister ik niet terwijl ik praat; met Stil kap je me af.")
+                await self.tell(type="state", state="listening")
+                continue
             if not taken:
                 if not re.search(r"\b(stop|wacht|ho|stil)\b", text, re.I):
                     self.journal.add("ignored", text=text)
@@ -668,6 +770,9 @@ class Call:
             for w in speech.work:
                 self.spawn(self._work(w))
         except (asyncio.CancelledError, ConnectionError):
+            if not kas and not said:  # Kas spoke first: tell it after that
+                self.journal.add("postponed")
+                self.news.put_nowait(text.removeprefix(DONE))
             raise
         except Exception as e:
             log.exception("no answer")
@@ -682,15 +787,19 @@ class Call:
 
     async def _obey(self, order):
         try:
-            await self._set(json.loads(order), "voice")
+            changed = await self._set(json.loads(order), "voice")
+            # So that it knows, instead of guessing, what it did.
+            now = json.dumps(changed, ensure_ascii=False) if changed else "niets"
+            self.note = f"[door jou net echt veranderd: {now}] "
         except ValueError:
             log.warning("not a setting: %s", order)
 
     async def _sentence(self, text, said, since, kas):
         begun = time.monotonic()
-        audio = await asyncio.to_thread(self.models.say, text, self.settings["tempo"])
+        audio = await asyncio.to_thread(self.models.say, self.settings.sounds(text), self.settings["tempo"])
         if not said:
-            self.sounded = time.monotonic()
+            self.sounded, self.last = time.monotonic(), ""
+        self.last += " " + text
         if not said and since:
             log.info("first sound %.2fs after the end of speech", self.sounded - since)
             pause = self.settings["pauze"]
@@ -762,7 +871,7 @@ class Call:
             body = await self.news.get()
             while self.talking or self.heard or time.monotonic() < self.until + 0.7 or (self.reply and not self.reply.done()):
                 await asyncio.sleep(0.2)
-            await self._answer(f"[werk klaar] {body}", kas=False)
+            await self._answer(DONE + body, kas=False)
 
 
 # ---- Web ----------------------------------------------------------------
