@@ -60,9 +60,57 @@
                   -f s16le -ar 22050 -ac 1 -i pipe:0 \
                   -c:a libopus -b:a 32k -application voip -f ogg "$1"
           '';
+          # Talking in real time (call/): a page, and speech recognition, a
+          # quick model and Piper behind it. A program of its own, with its
+          # own unit; not part of the default package.
+          callPython = pkgs.python3.withPackages (p: [
+            p.aiohttp
+            p.numpy
+            p.sherpa-onnx
+            (p.toPythonModule piper)
+          ]);
+          asrUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
+          vad = pkgs.fetchurl {
+            url = "${asrUrl}/silero_vad.onnx";
+            hash = "sha256-niRJ4Qh0ltjUyrqQfyPgvT942R+lUkebucI6wJy7H9Y=";
+          };
+          # Dutch and English, some ten times faster than it is spoken.
+          parakeet =
+            pkgs.runCommand "parakeet-tdt-0.6b-v3-int8"
+              {
+                src = pkgs.fetchurl {
+                  url = "${asrUrl}/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
+                  hash = "sha256-orxQhmfhAWAk1KM1YnwfPYZqC55woief7SmbGOdW49E=";
+                };
+              }
+              ''
+                mkdir $out
+                tar xjf $src --strip-components=1 -C $out --wildcards '*.onnx' '*/tokens.txt'
+              '';
+          call =
+            pkgs.runCommand "parley-call"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                meta.mainProgram = "parley-call";
+              }
+              ''
+                export CALL_ASR=${parakeet} CALL_VAD=${vad} CALL_VOICE=${voice}/voice.onnx
+                cp ${./call/parley-call.py} parley-call.py
+                cp ${./call/test_call.py} test_call.py
+                HOME=$PWD ${callPython}/bin/python3 -m unittest -v test_call
+                makeWrapper ${callPython}/bin/python3 $out/bin/parley-call \
+                  --add-flags "-I ${./call/parley-call.py}" \
+                  --set CALL_ASR ${parakeet} --set CALL_VAD ${vad} \
+                  --set CALL_VOICE ${voice}/voice.onnx --set CALL_PAGE ${./call/page.html}
+              '';
         in
         {
-          inherit parley transcribe speak;
+          inherit
+            parley
+            transcribe
+            speak
+            call
+            ;
           default =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.symlinkJoin {

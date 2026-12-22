@@ -158,6 +158,16 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   prompt go over `kubectl attach -i`, never in argv or the Job spec. No
   MCP tools, no session: use `reply = "text"` and `window N`. The Job is
   deleted when the turn ends, and a failure never falls back to a local run.
+- `call/`: talking in real time, a program of its own (`parley-call`, Python;
+  its header says how it works) with its own unit
+  (`~/.config/nixos/modules/parley-call.nix`), at
+  `https://call.lab.artintel.ai`. A web page, Silero VAD, Parakeet, an open
+  Haiku conversation without tools, and Piper. Real work becomes a
+  `schedule` in this room, through the standing client `call`; its posts are
+  read out in the call. Each device needs a token: `parley-call enroll`
+  prints a link that works once. Build (runs its tests, with the real speech
+  models) and restart apart from parley: `nix build .#call -o
+  ~/.config/parley/call`, then `sudo systemctl restart parley-call`.
 - `src/breaker.rs`: the circuit breaker (also used for the Matrix sync loop).
 
 ## State on the lab

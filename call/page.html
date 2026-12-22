@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="nl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Bel Reinout</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f5f2; --fg:#1d1d1b; --dim:#74726c; --go:#2c7a4b; --stop:#b3392f; --mine:#e6e3db }
+  @media (prefers-color-scheme: dark) { :root { --bg:#171716; --fg:#efede7; --dim:#98958d; --mine:#2b2a27 } }
+  * { box-sizing: border-box }
+  body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--fg);
+         font:17px/1.45 system-ui, sans-serif; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom) }
+  #log { flex:1; overflow-y:auto; padding:20px; max-width:40rem; width:100%; margin:auto }
+  #log p { margin:0 0 12px; overflow-wrap:anywhere }
+  .kas { background:var(--mine); padding:8px 12px; border-radius:12px; margin-left:15% !important }
+  .note { color:var(--dim); font-size:15px }
+  footer { text-align:center; padding:12px 20px 28px }
+  #state { color:var(--dim); min-height:1.5em; margin-bottom:12px }
+  button { font:600 20px system-ui, sans-serif; color:#fff; background:var(--go); border:0; border-radius:999px; padding:18px 44px }
+  button.on { background:var(--stop) }
+</style>
+<div id="log" aria-live="polite"></div>
+<footer><div id="state" role="status">Klaar om te bellen</div><button id="btn">Bel Reinout</button></footer>
+<script>
+const $ = id => document.getElementById(id);
+const store = { get: () => localStorage.getItem("token"), set: t => localStorage.setItem("token", t) };
+const STATES = { listening: "Ik luister", thinking: "Even denken…", speaking: "Reinout praat" };
+let call = null;
+
+function line(cls, text) {
+  const last = $("log").lastElementChild;
+  if (cls === "agent" && last?.className === "agent") last.textContent += " " + text;
+  else { const p = document.createElement("p"); p.className = cls; p.textContent = text; $("log").append(p); }
+  $("log").scrollTop = $("log").scrollHeight;
+}
+const state = s => $("state").textContent = s;
+const socket = hello => {
+  const ws = new WebSocket(location.origin.replace("http", "ws") + "/call");
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => ws.send(JSON.stringify(hello));
+  return ws;
+};
+
+// Averages the microphone's rate down to 16 kHz, in 40 ms pieces.
+const WORKLET = `registerProcessor("mic", class extends AudioWorkletProcessor {
+  constructor() { super(); this.pos = 0; this.sum = 0; this.n = 0; this.out = new Int16Array(640); this.i = 0; }
+  process([input]) {
+    const ch = input[0]; if (!ch) return true;
+    for (const x of ch) {
+      this.sum += x; this.n++; this.pos += 16000;
+      if (this.pos >= sampleRate) {
+        this.pos -= sampleRate;
+        this.out[this.i++] = Math.max(-1, Math.min(1, this.sum / this.n)) * 32767;
+        this.sum = this.n = 0;
+        if (this.i === 640) { this.port.postMessage(this.out.slice().buffer); this.i = 0; }
+      }
+    }
+    return true;
+  }
+})`;
+
+async function start() {
+  const c = call = { sources: new Set(), at: 0, rate: 22050 };
+  $("btn").textContent = "Ophangen"; $("btn").className = "on"; state("Verbinden…");
+  try {
+    // Made inside the tap: iOS only plays sound from a context started there.
+    c.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    c.ctx.resume();
+    c.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    await c.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+  } catch (e) { if (call === c) stop("Geen microfoon: " + e.message); return; }
+  if (call !== c) { release(c); return; }
+  navigator.wakeLock?.request("screen").then(l => call === c ? c.lock = l : l.release(), () => {});
+  const ws = c.ws = socket({ token: store.get() || "" });
+  ws.onmessage = e => {
+    if (typeof e.data !== "string") return play(c, e.data);
+    const m = JSON.parse(e.data);
+    if (m.type === "ready") {
+      c.rate = m.rate;
+      c.node = new AudioWorkletNode(c.ctx, "mic");
+      c.node.port.onmessage = p => ws.readyState === 1 && ws.send(p.data);
+      c.ctx.createMediaStreamSource(c.mic).connect(c.node);
+      state(STATES.listening);
+    }
+    else if (m.type === "state") { c.state = m.state; if (!(m.state === "listening" && c.sources.size)) state(STATES[m.state]); }
+    else if (m.type === "text") line(m.who === "Kas" ? "kas" : "agent", m.text);
+    else if (m.type === "work") line("note", "Doorgegeven: " + m.text);
+    else if (m.type === "error") line("note", m.text);
+    else if (m.type === "stop") { for (const s of c.sources) s.stop(); c.sources.clear(); c.at = 0; }
+    else if (m.type === "denied") stop(m.text);
+  };
+  ws.onclose = () => call === c && stop("Verbinding verbroken");
+}
+
+function play(c, data) {
+  const pcm = new Int16Array(data), buf = c.ctx.createBuffer(1, pcm.length, c.rate), out = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+  const s = c.ctx.createBufferSource(); s.buffer = buf; s.connect(c.ctx.destination);
+  c.at = Math.max(c.ctx.currentTime + 0.03, c.at); s.start(c.at); c.at += buf.duration;
+  c.sources.add(s); state(STATES.speaking);
+  s.onended = () => { c.sources.delete(s); if (call === c && !c.sources.size) state(STATES[c.state] || STATES.listening); };
+}
+
+function release(c) {
+  c.ws?.close(); c.mic?.getTracks().forEach(t => t.stop()); c.lock?.release(); c.ctx?.close();
+}
+function stop(why) {
+  const c = call; call = null; if (c) release(c);
+  $("btn").textContent = "Bel Reinout"; $("btn").className = ""; state(why || "Opgehangen");
+}
+$("btn").onclick = () => call ? stop() : start();
+
+const code = location.hash.match(/^#e=([\w-]+)$/)?.[1];
+if (code) {
+  history.replaceState(null, "", "/");
+  state("Apparaat koppelen…");
+  const ws = socket({ enroll: code });
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.token) { store.set(m.token); state("Gekoppeld. Je kunt bellen."); } else state(m.text);
+  };
+  ws.onerror = () => state("Koppelen mislukt: geen verbinding");
+}
+</script>
+</html>
