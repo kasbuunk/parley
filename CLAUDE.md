@@ -163,8 +163,11 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   (`~/.config/nixos/modules/parley-call.nix`), at
   `https://call.lab.artintel.ai`. Every agent whose room is in
   `clients/call.toml` with read and write can be called, each with its own
-  name, notes and room (`…/#nixos` opens on Wouter); not vz and koekoek,
-  where others would read the call. A new grant there needs a parley
+  name, notes and room (`…/#nixos` opens on Wouter); not vz, where others
+  would read the call. Koekoek is a group call: Kas and Camille each on their
+  own phone, hearing each other (the page's audio is relayed), with Melchior
+  silent (`<stil/>`) when they talk to each other. A device belongs to a person
+  (`parley-call enroll camille`), who can call only rooms they are a member of. A new grant there needs a parley
   restart. A web page, Silero VAD, Parakeet, an open
   Haiku conversation without tools, and Piper. Real work becomes a
   `schedule` in that agent's room, through the standing client `call`; its posts are

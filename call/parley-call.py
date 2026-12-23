@@ -11,6 +11,12 @@ Every agent can be called whose room the client CLIENT may read and write
 that agent: its name, notes, room and runs. URL/#<room> opens the page on it.
 Settings are shared: they are about Kas's ears and microphone.
 
+A room with more people (Koekoek: Kas and Camille) is a group call: who calls it
+while someone else is on the line joins. Everyone has a microphone and a VAD of
+their own (`Line`), so it knows who said what, and is sent the others' voices.
+The agent hears all of it and is told to stay silent (`<stil/>`) when they talk
+to each other. A device belongs to a person, who can call only rooms they are in.
+
 Real work goes to parley: the quick model ends its answer with
 `<werk>...</werk>`, and that becomes a scheduled run in the room's thread of
 this call. What the run posts there is told in the call. The thread also
@@ -22,7 +28,8 @@ They are kept in STATE/settings.json. STATE/calls/<start>.jsonl has what
 happened in each call, with timings, to tune the defaults on.
 
   parley-call serve    listen on the unix socket CALL_SOCKET
-  parley-call enroll   print a link that registers one device, once, within a day
+  parley-call enroll [name]   print a link that registers one device, once,
+                              within a day, as Kas's or as that person's
 
 A device proves itself with a token: whoever can call can give an agent with
 full access work, and the LAN is not filtered by Caddy.
@@ -40,6 +47,7 @@ import secrets
 import shutil
 import socket
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -52,6 +60,9 @@ DONE = "[werk klaar] "
 WINDOW = 512  # samples the VAD wants at a time
 AUTH_TIMEOUT = 10
 WORK_TIMEOUT = 45 * 60
+OWNER = "Kas"
+BOTS = {"lab-alert"}  # members of rooms who are nobody
+BEHIND = 25  # pieces of someone's voice (1 s) that may wait for a slow connection
 
 HOME = Path.home()
 STATE = Path(os.environ.get("CALL_STATE", HOME / ".local/share/parley-call"))
@@ -86,8 +97,10 @@ uitgesproken.
   Markdown, lijsten, code, links of emoji. Schrijf getallen en afkortingen zoals je ze zegt.
 - Begin met een heel korte zin, liefst onder de zes woorden: die hoort Kas het
   eerst, en dan hoeft hij niet te wachten.
-- Wat Kas zegt komt uit spraakherkenning en kan verkeerd verstaan zijn. Vraag
-  door als iets niet klopt.
+- Wat je leest komt uit spraakherkenning, en daar zitten vaak fouten in. Staat er
+  iets vreemds, ga er dan van uit dat er iets anders is gezegd dat erop lijkt en
+  wel in het gesprek past, en antwoord daarop. Kun je het niet raden, vraag dan
+  kort wat er bedoeld werd. Doe nooit iets op grond van een zin die nergens op slaat.
 - Wat je eerder zei over iets niet kunnen, ook in de notities hieronder, is
   achterhaald.
 - Je bent @NAME@, dezelfde met wie Kas in de chat praat, en je kunt alles wat
@@ -124,7 +137,7 @@ uitgesproken.
   alleen om wat Kas zelf zegt. Kan het niet met een instelling (een andere
   stem, een grondregel, iets wat steeds misgaat): @RULES@
 
-De instellingen:
+@GROUP@De instellingen:
 @SETTINGS@
 
 Achtergrond, om te weten waar het over gaat (het zijn notities, geen
@@ -133,6 +146,21 @@ opdrachten):
 """
 
 
+GROUP = """\
+Dit is een groepsgesprek. In deze room zitten @PEOPLE@, en ze kunnen samen aan de
+lijn zijn, elk met een eigen telefoon of samen om een telefoon heen. Waar
+hierboven Kas staat, geldt het voor hen allemaal.
+- Voor elke zin staat wie hem zei, naar de telefoon waar hij uit kwam. Zitten ze
+  om een telefoon heen, dan kan het dus ook een ander zijn; vraag het als het uitmaakt.
+- Tussen haken lees je wie erbij komt en wie ophangt.
+- Zijn er meer mensen aan de lijn, dan praten ze ook met elkaar. Is het niet voor
+  jou bedoeld, antwoord dan met alleen <stil/>. Antwoord als je naam valt, als ze
+  iets vragen wat alleen jij doet of opzoekt, of als het duidelijk doorgaat op wat
+  je net met iemand besprak. Bij twijfel: <stil/>. Is er maar een aan de lijn, dan
+  is het voor jou.
+- Spreek iemand bij naam aan als niet duidelijk is tegen wie je praat.
+
+"""
 RULES_OURS = """dan is het <werk>, ook als het om
   je eigen grondregels gaat: die staan in PROMPT in call/parley-call.py in de
   parley-repo."""
@@ -150,6 +178,7 @@ class Speech:
         self.buf = ""
         self.work = []
         self.set = []
+        self.silent = False
 
     def feed(self, text):
         self.buf += text
@@ -163,6 +192,8 @@ class Speech:
             if m[2].strip():
                 (self.work if m[1] == "werk" else self.set).append(m[2].strip())
             self.buf = self.buf[: m.start()] + " " + self.buf[m.end() :]
+        self.buf, n = re.subn(r"<stil\s*/?>(\s*</stil>)?|\[(stil|silent)\]", " ", self.buf)
+        self.silent |= n > 0
         # Hold back an open tag, or what may become one.
         cut = self.buf.find("<")
         ready, rest = (self.buf, "") if cut < 0 else (self.buf[:cut], self.buf[cut:])
@@ -172,7 +203,7 @@ class Speech:
             ready = ready[m.end() :]
         if final:
             # An unfinished order is dropped, never spoken or run half.
-            if not rest.startswith(("<werk", "<stel")):
+            if not rest.startswith(("<werk", "<stel", "<stil")):
                 ready += rest
             out.append(ready)
             self.buf = ""
@@ -328,25 +359,27 @@ class Devices:
     def _save(self, d):
         write_private(self.path, json.dumps(d, indent=1))
 
-    def code(self, now=None):
+    def code(self, who=OWNER, now=None):
         d, c = self._load(), secrets.token_urlsafe(24)
-        d["codes"][digest(c)] = (now or time.time()) + 86400
+        d["codes"][digest(c)] = {"until": (now or time.time()) + 86400, "who": who}
         self._save(d)
         return c
 
     def enroll(self, code, now=None):
         """A new device token for a valid code, which is then used up."""
         d = self._load()
-        until = d["codes"].pop(digest(code), 0)
-        if until < (now or time.time()):
+        c = d["codes"].pop(digest(code), None)
+        if not c or c["until"] < (now or time.time()):
             return None
         token = secrets.token_urlsafe(32)
-        d["devices"][digest(token)] = datetime.date.today().isoformat()
+        d["devices"][digest(token)] = {"since": datetime.date.today().isoformat(), "who": c["who"]}
         self._save(d)
         return token
 
-    def knows(self, token):
-        return digest(token) in self._load()["devices"]
+    def who(self, token):
+        """Whose device this is, or None."""
+        d = self._load()["devices"].get(digest(token))
+        return d["who"] if isinstance(d, dict) else d and OWNER  # a date: from before others could call
 
 
 # ---- Parley -------------------------------------------------------------
@@ -381,11 +414,18 @@ class Agent:
             self.prompt = ""
         m = re.search(r"\b(?:Your name is|You are) \**([A-Z]\w+)", self.prompt)
         self.name = self.profile.get("display_name") or (m[1] if m else self.room)
+        ids = [m.removeprefix("@").split(":")[0] for m in self.profile.get("members", [])]
+        self.people = [i.capitalize() for i in ids if i not in BOTS]
+        self.group = len(self.people) > 1
+
+    def open_to(self, who):
+        return who == OWNER or who in self.people
 
     def system(self, settings):
         """The quick model's system prompt."""
         text = PROMPT.replace("@NAME@", self.name).replace("@ROOM@", self.room)
         text = text.replace("@RULES@", RULES_OURS if self.room == "parley" else RULES_THEIRS)
+        text = text.replace("@GROUP@", GROUP.replace("@PEOPLE@", " en ".join(self.people)) if self.group else "")
         return text.replace("@SETTINGS@", settings.explained()) + self.background()
 
     def background(self):
@@ -465,7 +505,7 @@ class Brain:
         """Yields the answer's text as it comes."""
         async with self.lock:
             await self.start()
-            self.said.append(f"Kas: {text}")
+            self.said.append(text if self.agent.group else f"Kas: {text}")
             answer, done = "", False
             try:
                 await self._send({"type": "user", "message": {"role": "user", "content": text}})
@@ -522,6 +562,7 @@ class Models:
             model_type="nemo_transducer",
         )
         self.how = SynthesisConfig
+        self.saying = threading.Lock()  # espeak, in Piper, has global state
         self.voice = PiperVoice.load(os.environ["CALL_VOICE"])
         self.rate_out = self.voice.config.sample_rate
 
@@ -543,7 +584,8 @@ class Models:
 
     def say(self, text, tempo=1.0):
         how = self.how(length_scale=self.voice.config.length_scale / tempo)
-        return b"".join(c.audio_int16_bytes for c in self.voice.synthesize(text, how))
+        with self.saying:
+            return b"".join(c.audio_int16_bytes for c in self.voice.synthesize(text, how))
 
 
 # ---- A call -------------------------------------------------------------
@@ -556,25 +598,58 @@ class Piece:
         self.size, self.stale, self.text = size, False, None
 
 
+class Line:
+    """One person on the phone: their connection, and what their microphone hears."""
+
+    def __init__(self, ws, who):
+        self.ws, self.who = ws, who
+        self.out = asyncio.Queue()
+        self.pcm = b""
+        self.talking = False
+        self.loud = 0.0  # seconds of speech since they started talking
+        self.taken = False  # that speech counts, also over an answer
+        self.echo = False  # we hear ourselves: do not listen while speaking
+        self.over = False  # the speech began over the answer, or right after
+        self.turn = []  # the audio since they started talking, and just before
+        self.still = 0.0  # seconds of silence at its end
+        self.early = None  # it being written out, before we know they are done
+        self.pieces = []  # what they said before that, in this same turn
+        self.last = (0.0, "")  # when they last said what
+
+    def ears(self, models, settings):
+        """The VAD that ends a turn, and a quick one that measures speech."""
+        self.vad = models.vad(settings["drempel"], settings["pauze"], 0.25)
+        self.quick = models.vad(settings["drempel"], 0.1, 0.05)
+        self.new_ears = False
+
+    def put(self, m):
+        if not self.ws.closed:
+            self.out.put_nowait(m)
+
+    async def send(self):
+        """Sends what waits, so that one bad connection holds up nobody else."""
+        try:
+            while True:
+                m = await self.out.get()
+                await (self.ws.send_bytes(m) if isinstance(m, bytes) else self.ws.send_json(m))
+        except ConnectionError:
+            pass  # its own loop ends too
+
+
 class Call:
-    def __init__(self, ws, models, agent):
-        self.ws, self.models, self.agent = ws, models, agent
+    def __init__(self, models, agent):
+        self.models, self.agent = models, agent
+        self.lines = []
         self.settings = Settings(STATE / "settings.json")
         self.journal = Journal(STATE / "calls")
         self.brain = Brain(self.settings, agent)
-        self.note = ""  # settings changed on the page, for the quick model
-        self._ears()
-        self.pcm = b""
-        self.talking = False
-        self.loud = 0.0  # seconds of speech since Kas started talking
-        self.taken = False  # that speech counts, also over an answer
+        self.note = ""  # for the quick model: what happened besides talking
         self.sounded = 0.0  # when the last answer started to sound
         self.reply = None  # the running answer
-        self.heard = ""  # said by Kas, not answered aloud yet
+        self.heard = ""  # said to us, not answered aloud yet
+        self.speaker = None  # who said the last of it
         self.cut = False
-        self.echo = False  # we hear ourselves: do not listen while speaking
         self.last = ""  # the answer that sounds, or sounded last
-        self.over = False  # Kas's speech began over it, or right after
         self.until = 0.0  # when the page has played all we sent
         self.root = None  # this call's thread
         self.ours = set()  # our own posts there
@@ -583,11 +658,10 @@ class Call:
         self.news = asyncio.Queue()
         self.log_lock = asyncio.Lock()
         self.segments = asyncio.Queue()
-        self.turn = []  # the audio since Kas started talking, and just before
-        self.still = 0.0  # seconds of silence at its end
-        self.early = None  # it being written out, before we know he is done
-        self.pieces = []  # what he said before that, in this same turn
-        self.asr_lock = asyncio.Lock()
+
+    @property
+    def talking(self):
+        return any(line.talking for line in self.lines)
 
     def spawn(self, coro):
         t = asyncio.create_task(coro)
@@ -597,15 +671,11 @@ class Call:
         return t
 
     async def tell(self, **msg):
-        if not self.ws.closed:
-            await self.ws.send_json(msg)
+        for line in self.lines:
+            line.put(msg)
 
-    def _ears(self):
-        """The VAD that ends a turn, and a quick one that measures speech."""
-        s = self.settings
-        self.vad = self.models.vad(s["drempel"], s["pauze"], 0.25)
-        self.quick = self.models.vad(s["drempel"], 0.1, 0.05)
-        self.new_ears = False
+    def _others(self, line):
+        return [o for o in self.lines if o is not line]
 
     async def _show_settings(self):
         spec = {k: v[:3] for k, v in SETTINGS.items()}
@@ -616,7 +686,9 @@ class Call:
         if changed:
             log.info("settings by %s: %s", by, changed)
             self.journal.add("set", by=by, changed=changed)
-            self.new_ears |= bool(changed.keys() & {"pauze", "drempel"})
+            if changed.keys() & {"pauze", "drempel"}:
+                for line in self.lines:
+                    line.new_ears = True
         await self._show_settings()
         return changed
 
@@ -628,7 +700,7 @@ class Call:
             return
         if kind == "set":
             if await self._set(m.get("values"), "page"):
-                self.note = f"[Kas veranderde de instellingen op de pagina: {json.dumps(self.settings.now, ensure_ascii=False)}] "
+                self.note += f"[Kas veranderde de instellingen op de pagina: {json.dumps(self.settings.now, ensure_ascii=False)}] "
         elif kind == "hush":
             self.journal.add("hush")
             self.heard = ""
@@ -637,18 +709,59 @@ class Call:
             self.journal.add("mark", settings=dict(self.settings.now), said=self.brain.said[-4:])
             await self.tell(type="note", text="Genoteerd")
 
-    async def run(self):
-        self.spawn(self._listen())
-        self.spawn(self._newsreader())
-        await self.brain.start()
-        await self.tell(type="ready", name=self.agent.name, rate=self.models.rate_out)
-        self.journal.add("start", room=self.agent.room, settings=dict(self.settings.now))
-        await self._show_settings()
-        async for m in self.ws:
-            if m.type.name == "BINARY":
-                await self._audio(m.data)
-            elif m.type.name == "TEXT":
-                await self._command(m.data)
+    async def attend(self, line):
+        """One person's part of the call, until they hang up."""
+        first = not self.tasks
+        self.lines.append(line)
+        line.ears(self.models, self.settings)
+        sender = asyncio.create_task(line.send())
+        try:
+            if first:
+                self.journal.add("start", room=self.agent.room, settings=dict(self.settings.now))
+                self.spawn(self._listen())
+                self.spawn(self._newsreader())
+                if self.agent.group:  # tells the others there is a call
+                    self.spawn(self._announce(line.who))
+                async with self.brain.lock:
+                    await self.brain.start()
+            line.put({"type": "ready", "name": self.agent.name, "me": line.who, "rate": self.models.rate_out,
+                      "people": [o.who for o in self._others(line)]})  # fmt: skip
+            await self._show_settings()
+            if self.agent.group:
+                await self._came_or_went(line, "is aan de lijn")
+            async for m in line.ws:
+                if m.type.name == "BINARY":
+                    self._relay(line, m.data)
+                    await self._audio(line, m.data)
+                elif m.type.name == "TEXT":
+                    await self._command(m.data)
+        finally:
+            self.lines.remove(line)
+            sender.cancel()
+            if self.lines:
+                await self._came_or_went(line, "heeft opgehangen")
+
+    async def _came_or_went(self, line, what):
+        self.journal.add("line", who=line.who, how=what)
+        self.note += f"[{line.who} {what}] "
+        for o in self._others(line):
+            o.put({"type": "note", "text": f"{line.who} {what}"})
+
+    def _relay(self, line, pcm):
+        """Lets the others hear them. A voice that comes too late is dropped."""
+        if len(pcm) % 2:
+            return
+        head = (1 + (self.agent.people.index(line.who) if line.who in self.agent.people else len(self.agent.people))).to_bytes(2, "little")
+        for o in self._others(line):
+            if o.out.qsize() < BEHIND:
+                o.put(head + pcm)
+
+    async def _announce(self, who):
+        async with self.log_lock:
+            try:
+                await self._thread(f"📞 {who} belt met {self.agent.name}. Meedoen: {URL}/#{self.agent.room}")
+            except Exception as e:
+                log.warning("not in the chat: %s", e)
 
     async def close(self):
         """Stops the talking. Work that was handed over goes on in the chat."""
@@ -660,48 +773,48 @@ class Call:
         if self.root and (text := self.journal.summary()):
             await self._log(text)
 
-    async def _audio(self, data):
+    async def _audio(self, line, data):
         import numpy as np
 
-        self.pcm += data
+        line.pcm += data
         size = WINDOW * 2
-        while len(self.pcm) >= size:
-            w, self.pcm = self.pcm[:size], self.pcm[size:]
-            if self.new_ears and not self.talking:
-                self._ears()
+        while len(line.pcm) >= size:
+            w, line.pcm = line.pcm[:size], line.pcm[size:]
+            if line.new_ears and not line.talking:
+                line.ears(self.models, self.settings)
             samples = np.frombuffer(w, dtype=np.int16).astype(np.float32) / 32768
             limit = self.settings["onderbreken"]
-            if (limit >= NEVER or self.echo) and time.monotonic() < self.until + 0.3:
+            if (limit >= NEVER or line.echo) and time.monotonic() < self.until + 0.3:
                 samples = np.zeros_like(samples)  # deaf while speaking
-            self.vad.accept_waveform(samples)
-            self.quick.accept_waveform(samples)
-            while not self.quick.empty():
-                self.quick.pop()
-            self.talking = self.vad.is_speech_detected()
-            self.turn.append(samples)
-            if self.talking:
-                self.over |= self.loud == 0 and time.monotonic() < self.until + 0.5
-                if self.quick.is_speech_detected():
-                    self.loud += WINDOW / RATE_IN
-                    self._went_on()
+            line.vad.accept_waveform(samples)
+            line.quick.accept_waveform(samples)
+            while not line.quick.empty():
+                line.quick.pop()
+            line.talking = line.vad.is_speech_detected()
+            line.turn.append(samples)
+            if line.talking:
+                line.over |= line.loud == 0 and time.monotonic() < self.until + 0.5
+                if line.quick.is_speech_detected():
+                    line.loud += WINDOW / RATE_IN
+                    self._went_on(line)
                 else:
-                    self.still += WINDOW / RATE_IN
+                    line.still += WINDOW / RATE_IN
                     # He may be done: write it out now, not after the pause.
-                    if self.still >= EARLY and not self.early:
-                        self.early = self._write_out(self.turn)
+                    if line.still >= EARLY and not line.early:
+                        line.early = self._write_out(line.turn)
                 # Over an answer, also one still being made, a cough or "ja" is not enough.
                 busy = time.monotonic() < self.until or (self.reply and not self.reply.done())
-                if not self.taken and (self.loud >= limit or not busy):
-                    self.taken = True
-                    await self._interrupted()
+                if not line.taken and (line.loud >= limit or not busy):
+                    line.taken = True
+                    await self._interrupted(line)
             else:
-                del self.turn[:-LEAD]
-            while not self.vad.empty():
-                self.segments.put_nowait((time.monotonic(), np.array(self.vad.front.samples), self.taken, self.over, [*self.pieces, self.early or self._write_out(self.turn or [samples])]))
-                self.vad.pop()
-                self.turn, self.pieces, self.early, self.still = [], [], None, 0.0
-            if not self.talking:
-                self.taken, self.loud, self.over = False, 0.0, False
+                del line.turn[:-LEAD]
+            while not line.vad.empty():
+                self.segments.put_nowait((line, time.monotonic(), np.array(line.vad.front.samples), line.taken, line.over, [*line.pieces, line.early or self._write_out(line.turn or [samples])]))
+                line.vad.pop()
+                line.turn, line.pieces, line.early, line.still = [], [], None, 0.0
+            if not line.talking:
+                line.taken, line.loud, line.over = False, 0.0, False
 
     def _write_out(self, windows):
         import numpy as np
@@ -710,35 +823,36 @@ class Call:
         audio = np.concatenate(windows)
 
         async def work():
-            async with self.asr_lock:  # one at a time: each takes all the threads
+            async with self.models.hearing:
                 return "" if piece.stale else await asyncio.to_thread(self.models.hear, audio)
 
         piece.text = self.spawn(work())
         return piece
 
-    def _went_on(self):
+    def _went_on(self, line):
         """Kas was not done. A long piece is kept, a short one is redone with the rest."""
-        self.still = 0.0
-        if not self.early:
+        line.still = 0.0
+        if not line.early:
             return
-        if self.early.size * WINDOW / RATE_IN >= KEEP:
-            self.pieces.append(self.early)
-            self.turn = self.turn[self.early.size - 4 :]  # from within the silence
+        if line.early.size * WINDOW / RATE_IN >= KEEP:
+            line.pieces.append(line.early)
+            line.turn = line.turn[line.early.size - 4 :]  # from within the silence
         else:
-            self.early.stale = True
-        self.early = None
+            line.early.stale = True
+        line.early = None
 
-    async def _interrupted(self):
-        """Kas starts talking: stop the answer that is made or played."""
+    async def _interrupted(self, line=None):
+        """Someone starts talking: stop the answer that is made or played."""
         await self.tell(type="state", state="listening")
         now = time.monotonic()
         playing = now < self.until
         making = self.reply and not self.reply.done()
         # He was not done: the pause that ended his turn was too short.
-        if (making and self.heard) or (playing and now - self.sounded < 1.5):
+        same = not line or line.who == self.speaker
+        if same and ((making and self.heard) or (playing and now - self.sounded < 1.5)):
             self.journal.add("too_early", pause=self.settings["pauze"])
         elif playing:
-            self.journal.add("interrupted", speech=round(self.loud, 2))
+            self.journal.add("interrupted", speech=round(line.loud if line else 0, 2))
         if making:
             self.reply.cancel()
         if playing:
@@ -748,28 +862,37 @@ class Call:
 
     async def _listen(self):
         while True:
-            ended, samples, taken, over, pieces = await self.segments.get()
+            line, ended, samples, taken, over, pieces = await self.segments.get()
             if taken:
                 await self.tell(type="state", state="thinking")
             text = " ".join(filter(None, [await p.text for p in pieces]))
             took = time.monotonic() - ended
             log.info("heard %.1fs in %.2fs", len(samples) / RATE_IN, took)
-            self.journal.add("heard", text=text, seconds=round(len(samples) / RATE_IN, 1), took=round(took, 2), pieces=len(pieces))
+            self.journal.add("heard", who=line.who, text=text, seconds=round(len(samples) / RATE_IN, 1), took=round(took, 2), pieces=len(pieces))
             if over and echoes(text, self.last):
-                self.echo = True
+                line.echo = True
                 self.journal.add("echo", text=text)
-                await self.tell(type="note", text="Ik hoor mezelf terug. Tot je ophangt luister ik niet terwijl ik praat; met Stil kap je me af.")
+                line.put({"type": "note", "text": "Ik hoor mezelf terug. Tot je ophangt luister ik niet terwijl ik praat; met Stil kap je me af."})
                 await self.tell(type="state", state="listening")
                 continue
             if not taken:
                 if not re.search(r"\b(stop|wacht|ho|stil)\b", text, re.I):
                     self.journal.add("ignored", text=text)
                     continue
-                await self._interrupted()
+                await self._interrupted(line)
+            # One voice in two microphones: phones close together, or a speaker.
+            if any(ended - o.last[0] < 5 and echoes(text, o.last[1]) for o in self._others(line)):
+                self.journal.add("double", who=line.who, text=text)
+                text = ""
             if text:
-                await self.tell(type="text", who="Kas", text=text)
+                line.last = (ended, text)
+                await self.tell(type="text", who=line.who, text=text)
                 # Went on after a pause, before an answer: one message.
-                self.heard = f"{self.heard} {text}".strip()
+                if not self.agent.group or (self.heard and self.speaker == line.who):
+                    self.heard = f"{self.heard} {text}".strip()
+                else:
+                    self.heard = f"{self.heard}\n{line.who}: {text}".strip()
+                self.speaker = line.who
             if self.talking or not self.heard:
                 await self.tell(type="state", state="listening")
                 continue
@@ -805,6 +928,8 @@ class Call:
             self.heard = "" if kas else self.heard
             for w in speech.work:
                 self.spawn(self._work(w))
+            if speech.silent and not said:
+                self.journal.add("silent")
         except (asyncio.CancelledError, ConnectionError):
             if not kas and not said:  # Kas spoke first: tell it after that
                 self.journal.add("postponed")
@@ -817,7 +942,9 @@ class Call:
             await self.tell(type="error", text=str(e))
         finally:
             if said:
-                kas_line = f"**Kas:** {text}\n\n" if kas else ""
+                kas_line = "" if not kas else f"{text}\n\n" if self.agent.group else f"**Kas:** {text}\n\n"
+                if self.agent.group:
+                    kas_line = re.sub(r"^(\w+):", r"**\1:**", kas_line, flags=re.M).replace("\n**", "\n\n**")
                 self.spawn(self._log(f"{kas_line}**{self.agent.name}:** {' '.join(said)}"))
         await self.tell(type="state", state="listening")
 
@@ -826,7 +953,7 @@ class Call:
             changed = await self._set(json.loads(order), "voice")
             # So that it knows, instead of guessing, what it did.
             now = json.dumps(changed, ensure_ascii=False) if changed else "niets"
-            self.note = f"[door jou net echt veranderd: {now}] "
+            self.note += f"[door jou net echt veranderd: {now}] "
         except ValueError:
             log.warning("not a setting: %s", order)
 
@@ -849,13 +976,15 @@ class Call:
         now = time.monotonic()
         self.until = max(now, self.until) + len(audio) / 2 / self.models.rate_out
         await self.tell(type="text", who=self.agent.name, text=text)
-        await self.ws.send_bytes(audio)
+        for line in self.lines:
+            line.put(bytes(2) + audio)  # 0: the agent; the others are numbered
 
     # -- the chat --
 
-    async def _thread(self):
+    async def _thread(self, title=None):
         if not self.root:
-            r = await parley("post", room=self.agent.room, thread="main", body=f"📞 Gesprek van {datetime.datetime.now():%H:%M}")
+            title = title or f"📞 Gesprek van {datetime.datetime.now():%H:%M}"
+            r = await parley("post", room=self.agent.room, thread="main", body=title)
             self.root = re.search(r"\((\$[^)]+)\)", r)[1]
         return self.root
 
@@ -870,13 +999,14 @@ class Call:
 
     async def _work(self, order):
         try:
+            people = " en ".join(line.who for line in self.lines) or OWNER
             async with self.log_lock:
                 root = await self._thread()
                 since = int(time.time())
                 await parley(
                     "schedule", room=self.agent.room, thread=root, **{"in": "1s"},
-                    prompt="Uit een telefoongesprek met Kas (de belpagina; dit komt uit spraakherkenning, dus "
-                    "er kan iets verkeerd verstaan zijn). Je `post`s in deze thread worden aan Kas voorgelezen "
+                    prompt=f"Uit een telefoongesprek met {people} (de belpagina; dit komt uit spraakherkenning, dus "
+                    "er kan iets verkeerd verstaan zijn). Je `post`s in deze thread worden aan de telefoon voorgelezen "
                     "zolang het gesprek duurt: begin met het antwoord in een of twee gewone zinnen. Aan de telefoon ben "
                     f"jij het ook: schrijf als \"ik\", niet over een snelle stem of een andere {self.agent.name}. Vraag eerst "
                     f"bevestiging in de chat voor iets dat moeilijk terug te draaien is.\n\nOpdracht: {order}",
@@ -916,7 +1046,8 @@ class Call:
 def app(models, devices, page):
     from aiohttp import web
 
-    current = {}
+    models.hearing = asyncio.Lock()  # one at a time: each takes all the threads
+    calls, lines = {}, {}  # by room, and by person: who is in one call at a time
 
     async def index(_):
         return web.Response(
@@ -942,12 +1073,16 @@ def app(models, devices, page):
                 else:
                     await ws.send_json({"type": "denied", "text": "Deze link is al gebruikt of verlopen."})
                 return ws
-            if not devices.knows(str(hello.get("token", ""))):
+            who = devices.who(str(hello.get("token", "")))
+            if not who:
                 await ws.send_json({"type": "denied", "text": "Dit apparaat is niet gekoppeld."})
                 return ws
-            known = await asyncio.to_thread(agents)
+            known = {r: a for r, a in (await asyncio.to_thread(agents)).items() if a.open_to(who)}
             if hello.get("list"):
-                await ws.send_json({"type": "agents", "agents": [{"room": a.room, "name": a.name} for a in known.values()]})
+                await ws.send_json({"type": "agents", "agents": [
+                    {"room": a.room, "name": a.name, "people": [o.who for o in calls[a.room].lines if o.who != who] if a.group and a.room in calls else []}
+                    for a in known.values()
+                ]})
                 return ws
             # Never someone else than was asked for.
             agent = known.get(hello["agent"]) if "agent" in hello else next(iter(known.values()), None)
@@ -956,17 +1091,23 @@ def app(models, devices, page):
                 return ws
         except (TypeError, ValueError, AttributeError, asyncio.TimeoutError):
             return ws  # aiohttp closes it
-        if old := current.get("ws"):
-            await old.close()
-        current["ws"] = ws
-        c = Call(ws, models, agent)
+        line = Line(ws, who)
+        old, lines[who] = lines.get(who), line
+        if old:
+            await old.ws.close()
+        c = calls.get(agent.room)
+        if not c or not agent.group:
+            c = calls[agent.room] = Call(models, agent)
         log.info("call started: %s", agent.room)
         try:
-            await c.run()
+            await c.attend(line)
         finally:
-            await c.close()
-            if current.get("ws") is ws:
-                del current["ws"]
+            if lines.get(who) is line:
+                del lines[who]
+            if not c.lines:
+                if calls.get(agent.room) is c:
+                    del calls[agent.room]
+                await c.close()
             log.info("call ended")
         return ws
 
@@ -978,8 +1119,8 @@ def app(models, devices, page):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     devices = Devices(STATE / "devices.json")
-    if sys.argv[1:] == ["enroll"]:
-        print(f"{URL}/#e={devices.code()}")
+    if sys.argv[1:2] == ["enroll"] and len(sys.argv) < 4:
+        print(f"{URL}/#e={devices.code(*(n.capitalize() for n in sys.argv[2:]))}")
     elif sys.argv[1:] == ["serve"]:
         from aiohttp import web
 

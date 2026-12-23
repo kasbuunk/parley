@@ -12,6 +12,8 @@
   #log { flex:1; overflow-y:auto; padding:20px; max-width:40rem; width:100%; margin:auto }
   #log p { margin:0 0 12px; overflow-wrap:anywhere }
   .kas { background:var(--mine); padding:8px 12px; border-radius:12px; margin-left:15% !important }
+  .other b { display:block; font-size:14px; color:var(--dim) }
+  .other { background:var(--mine); padding:8px 12px; border-radius:12px; margin-right:15% !important }
   .note { color:var(--dim); font-size:15px }
   footer { text-align:center; padding:12px 20px 28px }
   #state { color:var(--dim); min-height:1.5em; margin-bottom:12px }
@@ -26,7 +28,7 @@
   #who :checked + span { background:var(--go); color:#fff }
   #who :checked + span small { color:#fff }
   #who :focus-visible + span { outline:3px solid var(--dim); outline-offset:2px }
-  #live { display:flex; gap:8px; justify-content:center; margin-top:14px }
+  #live { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin-top:14px }
   #tune { max-width:26rem; margin:16px auto 0; text-align:left; font-size:15px; max-height:45dvh; overflow-y:auto }
   #tune label { display:block; margin-bottom:12px }
   #tune label span { display:flex; justify-content:space-between; gap:12px }
@@ -39,6 +41,7 @@
 <div id="log" aria-live="polite"></div>
 <footer><div id="state" role="status">Klaar om te bellen</div><fieldset id="who" aria-label="Wie wil je bellen?" hidden></fieldset><button id="btn">Bellen</button>
 <div id="live" hidden>
+  <button class="small" id="mute" aria-pressed="false">Microfoon uit</button>
   <button class="small" id="hush">Stil</button>
   <button class="small" id="mark">Ging niet goed</button>
   <button class="small" id="more" aria-expanded="false" aria-controls="tune">Afstellen</button>
@@ -60,14 +63,14 @@ function choose(room) {
     const l = document.createElement("label"), i = document.createElement("input"), s = document.createElement("span"), r = document.createElement("small");
     i.type = "radio"; i.name = "who"; i.checked = a === who;
     i.onchange = () => { who = a; localStorage.setItem("who", a.room); idle(); };
-    r.textContent = a.room; s.append(a.name, r); l.append(i, s);
+    r.textContent = a.people?.length ? a.people.join(" en ") + " aan de lijn" : a.room; s.append(a.name, r); l.append(i, s);
     return l;
   }));
   idle();
 }
 function idle() {
   $("who").hidden = !!call || agents.length < 2;
-  if (!call) { $("btn").textContent = who ? "Bel " + who.name : "Bellen"; document.title = $("btn").textContent; }
+  if (!call) { $("btn").textContent = !who ? "Bellen" : who.people?.length ? "Doe mee" : "Bel " + who.name; document.title = $("btn").textContent; }
 }
 function load() {
   if (!store.get()) return;
@@ -111,13 +114,18 @@ function settings({ now, spec }) {
 $("stijl").onchange = e => set({ stijl: e.target.value });
 $("reset").onclick = () => { $("stijl").blur(); set({ standaard: true }); };
 $("hush").onclick = () => send({ type: "hush" });
+$("mute").onclick = () => mute(call?.mic?.getAudioTracks()[0]?.enabled);
+function mute(off) {
+  for (const t of call?.mic?.getAudioTracks() || []) t.enabled = !off;
+  $("mute").textContent = off ? "Microfoon aan" : "Microfoon uit"; $("mute").setAttribute("aria-pressed", !!off);
+}
 $("mark").onclick = () => send({ type: "mark" });
 $("more").onclick = () => { const h = $("tune").hidden = !$("tune").hidden; $("more").setAttribute("aria-expanded", !h); };
 
-function line(cls, text) {
+function line(cls, text, name) {
   const last = $("log").lastElementChild;
   if (cls === "agent" && last?.className === "agent") last.textContent += " " + text;
-  else { const p = document.createElement("p"); p.className = cls; p.textContent = text; $("log").append(p); }
+  else { const p = document.createElement("p"); p.className = cls; if (name) { const b = document.createElement("b"); b.textContent = name; p.append(b); } p.append(text); $("log").append(p); }
   $("log").scrollTop = $("log").scrollHeight;
 }
 const state = s => $("state").textContent = s;
@@ -146,15 +154,41 @@ const WORKLET = `registerProcessor("mic", class extends AudioWorkletProcessor {
   }
 })`;
 
+// Someone else's voice: their 16 kHz pieces, evened out by a small buffer.
+const VOICE = `registerProcessor("voice", class extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.q = []; this.n = 0; this.i = 0; this.pos = 0; this.a = this.b = 0; this.on = false;
+    this.port.onmessage = e => {
+      this.q.push(e.data); this.n += e.data.length;
+      while (this.n > 9600) { this.n -= this.q.shift().length - this.i; this.i = 0; } // over 0.6 s late: skip
+    };
+  }
+  next() {
+    if (!this.q.length) { this.on = false; return 0; }
+    const x = this.q[0][this.i++] / 32768; this.n--;
+    if (this.i >= this.q[0].length) { this.q.shift(); this.i = 0; }
+    return x;
+  }
+  process(_, [[out]]) {
+    if (!this.on && this.n >= 1920) this.on = true;
+    for (let k = 0; k < out.length; k++) {
+      this.pos += 16000 / sampleRate;
+      while (this.pos >= 1) { this.pos--; this.a = this.b; this.b = this.on ? this.next() : 0; }
+      out[k] = this.a + (this.b - this.a) * this.pos;
+    }
+    return true;
+  }
+})`;
+
 async function start() {
-  const c = call = { who, sources: new Set(), at: 0, rate: 22050 };
+  const c = call = { who, sources: new Set(), voices: {}, at: 0, rate: 22050 };
   $("btn").textContent = "Ophangen"; $("btn").className = "on"; state("Verbinden…"); idle();
   try {
     // Made inside the tap: iOS only plays sound from a context started there.
     c.ctx = new (window.AudioContext || window.webkitAudioContext)();
     c.ctx.resume();
     c.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    await c.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+    await c.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET + ";" + VOICE], { type: "text/javascript" })));
   } catch (e) { if (call === c) stop("Geen microfoon: " + e.message); return; }
   if (call !== c) { release(c); return; }
   navigator.wakeLock?.request("screen").then(l => call === c ? c.lock = l : l.release(), () => {});
@@ -163,7 +197,8 @@ async function start() {
     if (typeof e.data !== "string") return play(c, e.data);
     const m = JSON.parse(e.data);
     if (m.type === "ready") {
-      c.rate = m.rate; c.name = m.name;
+      c.rate = m.rate; c.name = m.name; c.me = m.me; mute(false);
+      if (m.people.length) line("note", "Ook aan de lijn: " + m.people.join(" en "));
       c.node = new AudioWorkletNode(c.ctx, "mic");
       c.node.port.onmessage = p => ws.readyState === 1 && ws.send(p.data);
       c.ctx.createMediaStreamSource(c.mic).connect(c.node);
@@ -174,7 +209,7 @@ async function start() {
       `Laatste antwoord na ${num(m.wait)} s: ${num(m.pause)} wachten, ${num(m.think)} verstaan en denken, ${num(m.voice)} stem`;
     else if (m.type === "note") line("note", m.text);
     else if (m.type === "state") { c.state = m.state; if (!(m.state === "listening" && c.sources.size)) state(STATES[m.state]); }
-    else if (m.type === "text") line(m.who === "Kas" ? "kas" : "agent", m.text);
+    else if (m.type === "text") m.who === c.name ? line("agent", m.text) : m.who === c.me ? line("kas", m.text) : line("other", m.text, m.who);
     else if (m.type === "work") line("note", "Doorgegeven: " + m.text);
     else if (m.type === "error") line("note", m.text);
     else if (m.type === "stop") { for (const s of c.sources) s.stop(); c.sources.clear(); c.at = 0; }
@@ -184,7 +219,13 @@ async function start() {
 }
 
 function play(c, data) {
-  const pcm = new Int16Array(data), buf = c.ctx.createBuffer(1, pcm.length, c.rate), out = buf.getChannelData(0);
+  const from = new Int16Array(data, 0, 1)[0], pcm = new Int16Array(data, 2);
+  if (from) {
+    if (!c.voices[from]) (c.voices[from] = new AudioWorkletNode(c.ctx, "voice", { numberOfInputs: 0, outputChannelCount: [1] })).connect(c.ctx.destination);
+    c.voices[from].port.postMessage(pcm.slice());
+    return;
+  }
+  const buf = c.ctx.createBuffer(1, pcm.length, c.rate), out = buf.getChannelData(0);
   for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
   const s = c.ctx.createBufferSource(); s.buffer = buf; s.connect(c.ctx.destination);
   c.at = Math.max(c.ctx.currentTime + 0.03, c.at); s.start(c.at); c.at += buf.duration;
@@ -199,7 +240,7 @@ function stop(why) {
   const c = call; call = null; if (c) release(c);
   $("live").hidden = $("tune").hidden = true; $("more").setAttribute("aria-expanded", false);
   $("btn").className = ""; idle(); state(why || "Opgehangen");
-  if (!agents.length) load();
+  load();
 }
 $("btn").onclick = () => call ? stop() : start();
 

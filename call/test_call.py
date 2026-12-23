@@ -22,9 +22,13 @@ for room, name in (("parley", "Reinout"), ("nixos", "Wouter"), ("vz", "Paul")):
     (d / "room.toml").write_text(f'name = "{room}"\n')
     (d / "SYSTEM.md").write_text(f"Your name is {name}. Answer to it.")
     (d / "transcript.jsonl").write_text(json.dumps({"sender": "kas", "body": f"over {room}"}) + "\n")
+d = TMP / "parley/rooms/!koekoek"
+d.mkdir()
+(d / "room.toml").write_text('name = "koekoek"\nmembers = ["@kas:x", "@camille:x", "@lab-alert:x"]\n')
+(d / "SYSTEM.md").write_text("You are **Melchior**, the house agent.")
 (TMP / "parley/clients").mkdir()
 (TMP / "parley/clients/call.toml").write_text(
-    'home = "parley"\ntoken = "ab"\n[[access]]\nroom = "nixos"\nread = true\nwrite = true\n[[access]]\nroom = "vz"\nread = true\n'
+    'home = "parley"\ntoken = "ab"\n[[access]]\nroom = "nixos"\nread = true\nwrite = true\n[[access]]\nroom = "vz"\nread = true\n[[access]]\nroom = "koekoek"\nread = true\nwrite = true\n'
 )
 spec = importlib.util.spec_from_file_location("call", Path(__file__).with_name("parley-call.py"))
 call = importlib.util.module_from_spec(spec)
@@ -38,6 +42,10 @@ for line in sys.stdin:
         q = m["message"]["content"]
         if "sneller" in q:
             print(json.dumps({"type": "stream_event", "event": {"delta": {"text": '<stel>{"tempo": 1.5}</stel>Ik praat nu sneller.'}}}), flush=True)
+            print(json.dumps({"type": "result", "result": ""}), flush=True)
+            continue
+        if "elkaar" in q:
+            print(json.dumps({"type": "stream_event", "event": {"delta": {"text": "<stil/>"}}}), flush=True)
             print(json.dumps({"type": "result", "result": ""}), flush=True)
             continue
         words = ("Goed gehoord, dank je. <we", "rk>zoek dit op</werk>") if "werk" not in q else ("Klaar is het.",)
@@ -94,6 +102,12 @@ class Text(unittest.TestCase):
         self.assertEqual(call.names("Dat kan Parlay toch?"), "Dat kan parley toch?")
 
 
+    def test_silence_is_not_spoken(self):
+        for text in ("<stil/>", "<stil", "[silent]"):
+            s = call.Speech()
+            self.assertEqual(s.feed(text) + s.end(), [], text)
+
+
 class Who(unittest.TestCase):
     def test_each_agent_has_its_own_prompt(self):
         s = call.Settings(TMP / "w" / "settings.json")
@@ -137,10 +151,14 @@ class Pairing(unittest.TestCase):
         d = call.Devices(TMP / "d" / "devices.json")
         c = d.code()
         token = d.enroll(c)
-        self.assertTrue(d.knows(token))
+        self.assertEqual(d.who(token), "Kas")
+        self.assertEqual(d.who(d.enroll(d.code("Camille"))), "Camille")
         self.assertIsNone(d.enroll(c))
         self.assertIsNone(d.enroll(d.code(now=1)))
-        self.assertFalse(d.knows(c) or d.knows(""))
+        self.assertFalse(d.who(c) or d.who(""))
+        old = {"codes": {}, "devices": {call.digest("t"): "2026-12-22"}}
+        (TMP / "d" / "old.json").write_text(json.dumps(old))
+        self.assertEqual(call.Devices(TMP / "d" / "old.json").who("t"), "Kas")
         self.assertNotIn(token, d.path.read_text())
         self.assertEqual(stat.S_IMODE(d.path.stat().st_mode), 0o600)
 
@@ -180,9 +198,9 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         y = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.int16)
         return y.tobytes()
 
-    async def dial(self, **more):
+    async def dial(self, who="Kas", **more):
         ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
-        await ws.send_json({"token": self.devices.enroll(self.devices.code()), **more})
+        await ws.send_json({"token": self.devices.enroll(self.devices.code(who)), **more})
         self.assertEqual((await ws.receive_json(timeout=20))["type"], "ready")
         return ws
 
@@ -231,7 +249,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
     async def test_only_agents_it_may_reach_can_be_called(self):
         token = self.devices.enroll(self.devices.code())
         for hello, want in (
-            ({"list": True}, {"type": "agents", "agents": [{"room": "parley", "name": "Reinout"}, {"room": "nixos", "name": "Wouter"}]}),
+            ({"list": True}, {"type": "agents", "agents": [{"room": "parley", "name": "Reinout", "people": []}, {"room": "nixos", "name": "Wouter", "people": []}, {"room": "koekoek", "name": "Melchior", "people": []}]}),
             ({"agent": "vz"}, {"type": "denied", "text": "Deze agent kun je niet bellen."}),
         ):
             ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
@@ -239,6 +257,38 @@ class Talking(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await ws.receive_json(), want)
         ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
         await ws.send_json({"token": "guess", "list": True})
+        self.assertEqual((await ws.receive_json())["type"], "denied")
+
+    async def test_a_group_call(self):
+        kas = await self.dial(agent="koekoek")
+        camille = await self.dial("Camille", agent="koekoek")
+        await self.until(kas, lambda m: m.get("text") == "Camille is aan de lijn")
+        self.assertIn("/#koekoek", next(a["body"] for t, a in self.calls if a.get("thread") == "main"))
+        # To each other: both read it, Kas hears it, and the agent is silent.
+        await self.send(camille, self.spoken("Zullen we het samen met elkaar bespreken?") + bytes(32000 * 2))
+        got = await self.until(kas, lambda m: m["type"] == "text")
+        self.assertEqual(got[-1]["who"], "Camille")
+        self.assertTrue(any(m["type"] == "audio" and m["size"] == 1282 for m in got))
+        # To the agent: both hear the answer. The same words in the other phone count once.
+        said = self.spoken("Kun je mij goed verstaan?") + bytes(32000 * 2)
+        await self.send(kas, said)
+        await self.send(camille, said)
+        for ws in (kas, camille):
+            got = await self.until(ws, lambda m: m["type"] == "work")
+            texts = [(m["who"], m["text"]) for m in got if m["type"] == "text"]
+            self.assertIn("Melchior", [who for who, _ in texts])
+            self.assertEqual(len([t for _, t in texts if "verstaan" in t]), 1)
+            self.assertTrue(any(m["type"] == "audio" and m["size"] > 10000 for m in got))
+        await camille.close()
+        await self.until(kas, lambda m: m.get("text") == "Camille heeft opgehangen")
+        await kas.close()
+
+    async def test_others_call_only_rooms_they_are_in(self):
+        ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
+        await ws.send_json({"token": self.devices.enroll(self.devices.code("Camille")), "list": True})
+        self.assertEqual([a["room"] for a in (await ws.receive_json())["agents"]], ["koekoek"])
+        ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
+        await ws.send_json({"token": self.devices.enroll(self.devices.code("Camille")), "agent": "nixos"})
         self.assertEqual((await ws.receive_json())["type"], "denied")
 
     async def test_talking_stops_the_answer(self):
@@ -252,15 +302,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         await ws.close()
 
     async def test_a_result_is_told_after_kas_spoke_first(self):
-        class Ws:
-            closed = False
-
-            async def send_json(self, m):
-                pass
-
-            send_bytes = send_json
-
-        c = call.Call(Ws(), self.models, call.agents()["parley"])
+        c = call.Call(self.models, call.agents()["parley"])
         started = asyncio.Event()
 
         async def ask(text):
@@ -300,7 +342,7 @@ class Talking(unittest.IsolatedAsyncioTestCase):
         await ws.close()
 
     async def test_it_is_told_what_it_really_changed(self):
-        c = call.Call(None, self.models, call.agents()["parley"])
+        c = call.Call(self.models, call.agents()["parley"])
 
         async def shown():
             pass
