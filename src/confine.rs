@@ -7,8 +7,8 @@
 //! user's own credentials and picks the working directory.
 //!
 //! What crosses the boundary is kept out of the command line, which sudo
-//! logs: the message goes over stdin, and the MCP config (with the turn's
-//! token) is a file in `/run/parley-<user>` (owned parley:<user>, 2750).
+//! logs: the message goes over stdin, and the system prompt and the MCP
+//! config (with the turn's token) are files in `/run/parley-<user>` (owned parley:<user>, 2750).
 //! The turn's socket sits next to it and answers only that turn's token, so
 //! a token of another room's run is worth nothing here. The main `post.sock`
 //! stays closed to the user.
@@ -30,6 +30,9 @@ use crate::post::{self, Posts};
 
 /// On NixOS the setuid sudo is here; a service's PATH need not have it.
 pub const SUDO: &str = "/run/wrappers/bin/sudo";
+
+/// The folder that holds each user's `parley-<user>`.
+pub const RUN_DIRS: &str = "/run";
 
 /// Told to a confined run: what it does not have compared to other rooms.
 pub const PROMPT_NOTE: &str = "\n\n## Your limits here\n\n\
@@ -53,10 +56,11 @@ pub fn wrapper(user: &str) -> String {
     format!("/run/current-system/sw/bin/{user}-claude")
 }
 
-/// Where `user`'s runs get their socket and MCP config.
-pub fn run_dir(user: &str) -> Result<PathBuf> {
+/// Where `user`'s runs get their socket, MCP config and system prompt;
+/// `dirs` is [`RUN_DIRS`], except in tests.
+pub fn run_dir(dirs: &Path, user: &str) -> Result<PathBuf> {
     check_user(user)?;
-    Ok(PathBuf::from(format!("/run/parley-{user}")))
+    Ok(dirs.join(format!("parley-{user}")))
 }
 
 /// One turn's socket and MCP config, in the user's run directory. Dropping
@@ -122,8 +126,11 @@ mod tests {
         for bad in ["", "Paul", "../x", "a/b", "-n", "a b", "root;id", "2a"] {
             assert!(check_user(bad).is_err(), "{bad:?}");
         }
-        assert!(run_dir("../etc").is_err());
-        assert_eq!(run_dir("paul").unwrap(), Path::new("/run/parley-paul"));
+        assert!(run_dir(Path::new(RUN_DIRS), "../etc").is_err());
+        assert_eq!(
+            run_dir(Path::new(RUN_DIRS), "paul").unwrap(),
+            Path::new("/run/parley-paul")
+        );
         assert_eq!(wrapper("paul"), "/run/current-system/sw/bin/paul-claude");
     }
 

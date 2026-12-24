@@ -282,6 +282,7 @@ async fn main() -> Result<()> {
         ClaudeCode {
             cgroups,
             slots: Arc::new(tokio::sync::Semaphore::new(config.max_runs)),
+            files: agent::files_dir(config.data_dir.join("run"))?,
             ..ClaudeCode::new(config.claude.clone())
         },
         config.data_dir.join("rooms"),
@@ -1878,7 +1879,7 @@ async fn answer(
     // the main one; without it the turn does not run.
     let run_tools = match (&ticket, agent.run_as(room.room_id()).await) {
         (Some(t), Some(user)) => {
-            let made = confine::run_dir(&user).and_then(|dir| {
+            let made = confine::run_dir(confine::RUN_DIRS.as_ref(), &user).and_then(|dir| {
                 confine::RunTools::create(&dir, &tooling.exe, tooling.posts.clone(), &t.token)
             });
             match made {

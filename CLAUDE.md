@@ -25,7 +25,10 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   it and drops what waits.
 - `src/agent.rs`: one agent turn. Reads the room's folder, builds a `Run`,
   calls the `Harness`. `ClaudeCode` is the only harness: headless
-  `claude -p … --output-format json`. Per-conversation lock keeps turns in order;
+  `claude -p … --output-format json`. Every account can read a command line
+  (`/proc/<pid>/cmdline`), so the input goes over stdin, and the system
+  prompt and MCP config (with the turn's token) are files (0600) in
+  `run/` in the data dir, removed after the run and at start. Per-conversation lock keeps turns in order;
   a circuit breaker pauses runs after 3 failures in a row.
 - `src/memory.rs`: context modes, what a turn remembers of earlier ones:
   `session` (resume one Claude session), `fresh`, `window N` (quote the
@@ -140,8 +143,8 @@ is acceptable (Kas is around), but keep the way back open; see "Deploying".
   harness (summaries and digests too) as that Linux user:
   `sudo -n -u <user> /run/current-system/sw/bin/<user>-claude <args>`,
   cleared env, cwd `/` (the wrapper picks the workdir, so `workdir` is
-  refused). The message goes over stdin and the MCP config is a file, so
-  neither is in sudo's log. Each turn gets its own socket in
+  refused). The message goes over stdin; the system prompt and MCP config are
+  files in `/run/parley-<user>`, so none of it is in sudo's log. Each turn gets its own socket in
   `/run/parley-<user>` that accepts only its token. No `file`, `task`,
   `tasks`, trace link or transcript path. It fails closed: no sudo, no
   wrapper or no cgroup means no run.

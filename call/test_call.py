@@ -36,6 +36,9 @@ spec.loader.exec_module(call)
 
 FAKE = r"""#!/usr/bin/env python3
 import json, sys, time
+# The prompt is in a file: every account on the machine can read arguments.
+system = open(sys.argv[sys.argv.index("--system-prompt-file") + 1]).read()
+assert system and system not in sys.argv
 for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "user":

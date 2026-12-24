@@ -28,6 +28,7 @@
 
 use std::{
     collections::HashMap,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -286,6 +287,10 @@ pub struct ClaudeCode {
     pub program: String,
     /// The sudo that starts a `run_as` room's runs.
     pub sudo: String,
+    /// The folder with each `run_as` user's own folder, `parley-<user>`.
+    pub run_dirs: PathBuf,
+    /// Where a run's [`Files`] go; only parley's user may enter it.
+    pub files: PathBuf,
     /// Where each run gets a cgroup with memory limits (cgroup.rs); `None`
     /// when parley's cgroup is not delegated to it.
     pub cgroups: Option<Arc<crate::cgroup::Pool>>,
@@ -300,6 +305,8 @@ impl ClaudeCode {
         Self {
             program,
             sudo: crate::confine::SUDO.to_owned(),
+            run_dirs: crate::confine::RUN_DIRS.into(),
+            files: std::env::temp_dir(),
             cgroups: None,
             slots: Arc::new(tokio::sync::Semaphore::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -308,24 +315,28 @@ impl ClaudeCode {
         }
     }
 
-    fn args(run: &Run<'_>) -> Vec<String> {
+    /// The command line. Every account on the machine can read it (and sudo
+    /// logs it), so it holds no text of the room and no token: the input
+    /// goes over stdin, the rest is in `files`.
+    fn args(run: &Run<'_>, files: &Files) -> Vec<String> {
         let p = run.profile;
         let mut args: Vec<String> = vec!["-p".into()];
-        // A `run_as` run gets its input on stdin: sudo logs the arguments.
-        if p.run_as.is_none() {
-            args.push(run.input.into());
-        }
         args.push(match p.prompt {
-            PromptMode::Replace => "--system-prompt".into(),
-            PromptMode::Append => "--append-system-prompt".into(),
+            PromptMode::Replace => "--system-prompt-file".into(),
+            PromptMode::Append => "--append-system-prompt-file".into(),
         });
-        args.push(run.system_prompt.into());
+        args.push(files.prompt.path().display().to_string());
         args.extend(["--tools".into(), p.tools.clone()]);
         if !p.mcp {
             args.push("--strict-mcp-config".into());
         }
-        if let Some(config) = run.mcp_config {
-            args.extend(["--mcp-config".into(), config.into()]);
+        let mcp_config = match &files.mcp_config {
+            Some(file) => Some(file.path().display().to_string()),
+            // A `run_as` run's config is a path already (confine.rs).
+            None => run.mcp_config.map(Into::into),
+        };
+        if let Some(config) = mcp_config {
+            args.extend(["--mcp-config".into(), config]);
             args.extend(["--allowedTools".into(), "mcp__parley__post".into()]);
             // `AskUserQuestion` goes to parley, which asks with a poll
             // (ask.rs); the model does not see the tool itself.
@@ -357,6 +368,53 @@ impl ClaudeCode {
         args.extend(["--output-format".into(), "json".into()]);
         args
     }
+}
+
+/// What a run is given in files instead of on its command line. Dropping it
+/// removes them.
+struct Files {
+    prompt: tempfile::NamedTempFile,
+    mcp_config: Option<tempfile::NamedTempFile>,
+}
+
+impl Files {
+    fn create(cc: &ClaudeCode, run: &Run<'_>) -> Result<Self> {
+        let (dir, mode) = match run.profile.run_as.as_deref() {
+            // The folder is setgid: its user reads the file as the group.
+            Some(user) => (crate::confine::run_dir(&cc.run_dirs, user)?, 0o640),
+            None => (cc.files.clone(), 0o600),
+        };
+        let write = |name: &str, text: &str| {
+            use std::io::Write;
+            tempfile::Builder::new()
+                .prefix(name)
+                .permissions(std::fs::Permissions::from_mode(mode))
+                .tempfile_in(&dir)
+                .and_then(|mut f| f.write_all(text.as_bytes()).map(|()| f))
+                .with_context(|| format!("could not write the run's files in {}", dir.display()))
+        };
+        Ok(Self {
+            prompt: write("prompt-", run.system_prompt)?,
+            mcp_config: match run.mcp_config {
+                Some(config) if run.profile.run_as.is_none() => Some(write("mcp-", config)?),
+                _ => None,
+            },
+        })
+    }
+}
+
+/// Make the folder for runs' [`Files`], for parley's user only, and empty it:
+/// a parley that was killed could not remove its own.
+pub fn files_dir(dir: PathBuf) -> Result<PathBuf> {
+    let make = || {
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)
+    };
+    make().with_context(|| format!("could not make {}", dir.display()))?;
+    Ok(dir)
 }
 
 impl Harness for ClaudeCode {
@@ -397,18 +455,19 @@ impl Harness for ClaudeCode {
                     .arg(crate::confine::wrapper(user))
                     .env_clear()
                     // The wrapper picks the working directory.
-                    .current_dir("/")
-                    .stdin(Stdio::piped());
+                    .current_dir("/");
                 c
             }
             None => {
                 let mut c = Command::new(&self.program);
-                c.current_dir(run.workdir).stdin(Stdio::null());
+                c.current_dir(run.workdir);
                 c
             }
         };
+        let files = Files::create(self, run)?;
         command
-            .args(Self::args(run))
+            .args(Self::args(run, &files))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -426,9 +485,7 @@ impl Harness for ClaudeCode {
             Some(user) => format!("could not start the run as {user}"),
             None => format!("could not start {}", self.program),
         })?;
-        if run_as.is_some()
-            && let Some(mut stdin) = child.stdin.take()
-        {
+        if let Some(mut stdin) = child.stdin.take() {
             let input = run.input.to_owned();
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
@@ -1431,8 +1488,10 @@ mod tests {
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let sudo = script(&bin, sudo_body);
+        std::fs::create_dir_all(tmp.join("parley-paul")).unwrap();
         let cc = ClaudeCode {
             sudo,
+            run_dirs: tmp.into(),
             ..claude_in(
                 script(tmp, &format!("touch {}/fell-back", tmp.display())),
                 cg,
@@ -1447,7 +1506,7 @@ mod tests {
         };
         cc.run(&Run {
             profile: &profile,
-            system_prompt: "sys",
+            system_prompt: "the secret prompt",
             workdir: tmp,
             input: "the secret message",
             session: None,
@@ -1469,6 +1528,10 @@ mod tests {
              pwd > {out}/pwd\n\
              IFS= read -r line\n\
              printf '%s' \"$line\" > {out}/stdin\n\
+             for f in {out}/parley-paul/prompt-*; do\n\
+             IFS= read -r line < \"$f\"\n\
+             printf '%s' \"$line\" > {out}/prompt\n\
+             done\n\
              echo '{{\"result\":\"hi\",\"is_error\":false}}'"
         );
         // Cargo sets this for the test process; the child must not get it.
@@ -1489,7 +1552,10 @@ mod tests {
                 "-p"
             ]
         );
-        assert!(!args.contains(&"the secret message"), "{args:?}");
+        assert!(!args.iter().any(|a| a.contains("secret")), "{args:?}");
+        assert_eq!(read("prompt"), "the secret prompt");
+        let left = std::fs::read_dir(tmp.path().join("parley-paul")).unwrap();
+        assert_eq!(left.count(), 0, "the prompt file is removed");
         assert!(args.contains(&"/run/parley-paul/run-x.json"), "{args:?}");
         assert_eq!(read("stdin"), "the secret message");
         assert_eq!(read("pwd").trim(), "/");
@@ -1680,35 +1746,75 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let workdir = tmp.path().join("room");
         std::fs::create_dir(&workdir).unwrap();
+        let files = files_dir(tmp.path().join("files")).unwrap();
         let dump = tmp.path().join("dump");
+        // Arguments, then what the files and stdin hold.
         let body = format!(
             r#"pwd -P > '{d}'
 for a in "$@"; do printf '<%s>\n' "$a"; done >> '{d}'
+cat '{f}'/prompt-* > '{d}.prompt'
+cat '{f}'/mcp-* > '{d}.mcp'
+cat > '{d}.stdin'
+stat -c %a '{f}' '{f}'/* > '{d}.modes'
 echo '{{"result":"ok"}}'"#,
-            d = dump.display()
+            d = dump.display(),
+            f = files.display(),
         );
-        let cc = claude(script(tmp.path(), &body), Duration::from_secs(10));
+        let cc = ClaudeCode {
+            files: files.clone(),
+            ..ClaudeCode::new(script(tmp.path(), &body))
+        };
+        let profile = Profile {
+            timeout_secs: 10,
+            ..Profile::default()
+        };
+        // Longer than one argument may be (128 KiB).
+        let input = format!("[Kas] secret {}", "x".repeat(200_000));
         let reply = cc
-            .run("be brief", &workdir, "[Kas] hi there")
+            .run(&Run {
+                profile: &profile,
+                system_prompt: "secret prompt",
+                workdir: &workdir,
+                input: &input,
+                session: None,
+                new_session: None,
+                persist: false,
+                mcp_config: Some("secret token"),
+            })
             .await
             .unwrap();
-        assert_eq!(reply, "ok"); // is_error defaults to false
+        assert_eq!(reply.text, "ok"); // is_error defaults to false
 
-        let dump = std::fs::read_to_string(dump).unwrap();
+        let read = |ext: &str| std::fs::read_to_string(format!("{}{ext}", dump.display())).unwrap();
+        assert_eq!(read(".prompt"), "secret prompt");
+        assert_eq!(read(".mcp"), "secret token");
+        assert!(read(".stdin") == input);
+        assert_eq!(read(".modes"), "700\n600\n600\n");
+        assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0, "removed");
+
+        let dump = read("");
+        assert!(!dump.contains("secret"), "{dump}");
         let mut lines = dump.lines();
         let pwd = lines.next().unwrap();
         assert_eq!(Path::new(pwd), workdir.canonicalize().unwrap());
         let args: Vec<&str> = lines.collect();
+        assert!(args[2].starts_with(&format!("<{}/prompt-", files.display())));
+        assert!(args[7].starts_with(&format!("<{}/mcp-", files.display())));
         assert_eq!(
-            args,
+            [&args[..2], &args[3..7], &args[8..]].concat(),
             [
                 "<-p>",
-                "<[Kas] hi there>",
-                "<--system-prompt>",
-                "<be brief>",
+                "<--system-prompt-file>",
                 "<--tools>",
                 "<>",
                 "<--strict-mcp-config>",
+                "<--mcp-config>",
+                "<--allowedTools>",
+                "<mcp__parley__post>",
+                "<--permission-prompt-tool>",
+                "<mcp__parley__approve>",
+                "<--disallowedTools>",
+                "<mcp__parley__approve>",
                 "<--setting-sources>",
                 "<>",
                 "<--disable-slash-commands>",
@@ -1720,27 +1826,43 @@ echo '{{"result":"ok"}}'"#,
     }
 
     #[test]
-    fn mcp_config_is_passed_with_the_post_tool_allowed() {
-        let profile = Profile::default();
-        let run = Run {
-            profile: &profile,
-            system_prompt: "s",
-            workdir: Path::new("/"),
-            input: "x",
-            session: None,
-            new_session: None,
-            persist: false,
-            mcp_config: Some("{}"),
+    fn the_run_as_user_can_read_its_prompt_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("parley-paul")).unwrap();
+        let cc = ClaudeCode {
+            run_dirs: tmp.path().into(),
+            ..ClaudeCode::new("claude".into())
         };
-        let args = ClaudeCode::args(&run);
-        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
-        assert_eq!(args[at + 1], "{}");
-        assert!(args.contains(&"mcp__parley__post".to_owned()));
-        let at = args
-            .iter()
-            .position(|a| a == "--permission-prompt-tool")
-            .unwrap();
-        assert_eq!(args[at + 1], "mcp__parley__approve");
+        let profile = Profile {
+            run_as: Some("paul".into()),
+            ..Profile::default()
+        };
+        let files = Files::create(
+            &cc,
+            &Run {
+                profile: &profile,
+                system_prompt: "s",
+                workdir: Path::new("/"),
+                input: "x",
+                session: None,
+                new_session: None,
+                persist: false,
+                mcp_config: Some("/run/parley-paul/run-x.json"),
+            },
+        )
+        .unwrap();
+        let mode = files.prompt.as_file().metadata().unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o640);
+        assert!(files.mcp_config.is_none(), "it is a path already");
+    }
+
+    #[test]
+    fn files_dir_starts_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = files_dir(tmp.path().join("run")).unwrap();
+        std::fs::write(dir.join("prompt-old"), "x").unwrap();
+        files_dir(dir.clone()).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     // ---- Agent with a fake harness ----
@@ -1959,11 +2081,12 @@ echo '{{"result":"ok"}}'"#,
             persist: true,
             mcp_config: None,
         };
-        let args = ClaudeCode::args(&run);
+        let files = Files::create(&ClaudeCode::new("claude".into()), &run).unwrap();
+        let args = ClaudeCode::args(&run, &files);
         let at = args.iter().position(|a| a == "--session-id").unwrap();
         assert_eq!(args[at + 1], "u-1");
         run.session = Some("old");
-        let args = ClaudeCode::args(&run);
+        let args = ClaudeCode::args(&run, &files);
         assert!(!args.contains(&"--session-id".to_owned()));
         assert!(args.contains(&"--resume".to_owned()));
     }

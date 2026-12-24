@@ -481,15 +481,21 @@ class Brain:
             system += "\n\n## Dit gesprek tot nu toe\n" + "\n".join(self.said[-30:])
         cwd = STATE / "empty"
         cwd.mkdir(parents=True, exist_ok=True)
-        self.proc = await asyncio.create_subprocess_exec(
-            CLAUDE, "-p", "--model", MODEL,
-            "--input-format", "stream-json", "--output-format", "stream-json",
-            "--include-partial-messages", "--verbose", "--no-session-persistence",
-            "--tools", "", "--setting-sources", "", "--strict-mcp-config",
-            "--system-prompt", system,
-            cwd=cwd, limit=1 << 24,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        )  # fmt: skip
+        # Not as an argument: every account on the machine can read those.
+        # A file in memory, gone when both processes have closed it.
+        fd = os.memfd_create("system")
+        with open(fd, "w") as f:
+            f.write(system)
+            f.flush()
+            self.proc = await asyncio.create_subprocess_exec(
+                CLAUDE, "-p", "--model", MODEL,
+                "--input-format", "stream-json", "--output-format", "stream-json",
+                "--include-partial-messages", "--verbose", "--no-session-persistence",
+                "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+                "--system-prompt-file", f"/dev/fd/{fd}",
+                pass_fds=(fd,), cwd=cwd, limit=1 << 24,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            )  # fmt: skip
 
     async def _send(self, msg):
         self.proc.stdin.write(json.dumps(msg).encode() + b"\n")
