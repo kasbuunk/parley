@@ -210,6 +210,7 @@ threads = true
 reply = "tool"
 trigger = "message"
 trace = "https://agents.example.org"
+call = "https://call.example.org"   # a link to call this agent (see call/)
 
 [[access]]
 room = "life"      # another room's name or ID

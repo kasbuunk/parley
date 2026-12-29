@@ -123,6 +123,11 @@ pub struct Profile {
     /// Claude Code session file, and its first post here links to
     /// `<trace>/sessions/<session id>`, so a run can be followed live.
     pub trace: Option<String>,
+    /// Base URL of the call page (`call/`), e.g.
+    /// `https://call.lab.artintel.ai`. With it (and `name`), a turn's first
+    /// post here links to `<call>/#<name>`, which opens the page on this
+    /// agent. The room must be in `clients/call.toml` too.
+    pub call: Option<String>,
     /// Run the harness as this Linux user, through sudo and its wrapper,
     /// with a cleared environment (see `confine.rs`). Fails closed.
     pub run_as: Option<String>,
@@ -207,6 +212,7 @@ impl Default for Profile {
             max_depth: 10,
             voice: crate::voice::Voice::Reply,
             trace: None,
+            call: None,
             run_as: None,
             display_name: None,
             runtime: Runtime::Local,
@@ -1228,8 +1234,17 @@ impl<H: Harness> Agent<H> {
             (Some(_), None) => Some(new_session_id()?),
             _ => None,
         };
-        if let (Some(base), Some(id)) = (trace, session.as_ref().or(new_session.as_ref())) {
-            *link.lock().unwrap() = Some(trace_link(base, id));
+        let watch = trace
+            .zip(session.as_ref().or(new_session.as_ref()))
+            .map(|(base, id)| trace_link(base, id));
+        let call = profile
+            .call
+            .as_ref()
+            .zip(profile.name.as_ref())
+            .map(|(base, name)| call_link(base, name));
+        let links: Vec<String> = watch.into_iter().chain(call).collect();
+        if !links.is_empty() {
+            *link.lock().unwrap() = Some(links.join(" · "));
         }
         let run = Run {
             profile: &profile,
@@ -1286,13 +1301,20 @@ impl<H: Harness> Agent<H> {
     }
 }
 
-/// Where a turn's session can be watched, once known: set by
+/// The links under a turn's first post (its session, calling the agent),
+/// once known: set by
 /// [`Agent::reply_with`], taken by the turn's first post.
 pub type Link = Arc<std::sync::Mutex<Option<String>>>;
 
 /// The session viewer's page of session `id`, as a Markdown link.
 pub fn trace_link(base: &str, id: &str) -> String {
     format!("[🔍 sessie]({}/sessions/{id})", base.trim_end_matches('/'))
+}
+
+/// The call page, opened on the agent of the room called `name`, as a
+/// Markdown link.
+pub fn call_link(base: &str, name: &str) -> String {
+    format!("[📞 bel]({}/#{name})", base.trim_end_matches('/'))
 }
 
 /// A random (version 4) UUID, the form Claude Code wants for `--session-id`.
@@ -2045,6 +2067,42 @@ echo '{{"result":"ok"}}'"#,
             link.lock().unwrap().as_deref(),
             Some(format!("[🔍 sessie](https://agents.example/sessions/{id})").as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn call_links_to_the_page_on_this_agent() {
+        for (toml, want) in [
+            (
+                "name = \"nixos\"\ncall = \"https://call.example/\"\n",
+                Some("[📞 bel](https://call.example/#nixos)"),
+            ),
+            ("call = \"https://call.example\"\n", None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let agent = Agent::new(Fake::default(), tmp.path().to_owned());
+            let r = room("!a:example.org");
+            let dir = tmp.path().join(r.as_str());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("room.toml"), toml).unwrap();
+            let link = Link::default();
+            let said = [Said::new("Kas", "hi")];
+            agent.reply_with(&r, None, &said, &[], None, &link).await;
+            assert_eq!(link.lock().unwrap().as_deref(), want);
+
+            // Next to the session's link, in one line.
+            std::fs::write(
+                dir.join("room.toml"),
+                format!("{toml}trace = \"https://agents.example\"\n"),
+            )
+            .unwrap();
+            agent.reply_with(&r, None, &said, &[], None, &link).await;
+            let got = link.lock().unwrap().clone().unwrap();
+            assert!(got.starts_with("[🔍 sessie]("), "{got}");
+            match want {
+                Some(w) => assert!(got.ends_with(&format!(") · {w}")), "{got}"),
+                None => assert!(!got.contains('📞'), "{got}"),
+            }
+        }
     }
 
     #[tokio::test]
