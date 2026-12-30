@@ -26,9 +26,13 @@ d = TMP / "parley/rooms/!koekoek"
 d.mkdir()
 (d / "room.toml").write_text('name = "koekoek"\nmembers = ["@kas:x", "@camille:x", "@lab-alert:x"]\n')
 (d / "SYSTEM.md").write_text("You are **Melchior**, the house agent.")
+d = TMP / "parley/rooms/!oscar"
+d.mkdir()
+(d / "room.toml").write_text('name = "oscar"\nmembers = ["@camille:x"]\n')
+(d / "SYSTEM.md").write_text("Your name is Oscar. Camille's husband Kas is not in the room.")
 (TMP / "parley/clients").mkdir()
 (TMP / "parley/clients/call.toml").write_text(
-    'home = "parley"\ntoken = "ab"\n[[access]]\nroom = "nixos"\nread = true\nwrite = true\n[[access]]\nroom = "vz"\nread = true\n[[access]]\nroom = "koekoek"\nread = true\nwrite = true\n'
+    'home = "parley"\ntoken = "ab"\n[[access]]\nroom = "nixos"\nread = true\nwrite = true\n[[access]]\nroom = "vz"\nread = true\n[[access]]\nroom = "koekoek"\nread = true\nwrite = true\n[[access]]\nroom = "oscar"\nread = true\nwrite = true\n'
 )
 spec = importlib.util.spec_from_file_location("call", Path(__file__).with_name("parley-call.py"))
 call = importlib.util.module_from_spec(spec)
@@ -289,10 +293,35 @@ class Talking(unittest.IsolatedAsyncioTestCase):
     async def test_others_call_only_rooms_they_are_in(self):
         ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
         await ws.send_json({"token": self.devices.enroll(self.devices.code("Camille")), "list": True})
-        self.assertEqual([a["room"] for a in (await ws.receive_json())["agents"]], ["koekoek"])
+        self.assertEqual([a["room"] for a in (await ws.receive_json())["agents"]], ["koekoek", "oscar"])
         ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
         await ws.send_json({"token": self.devices.enroll(self.devices.code("Camille")), "agent": "nixos"})
         self.assertEqual((await ws.receive_json())["type"], "denied")
+
+    async def test_a_private_room_is_only_for_who_is_in_it(self):
+        ws = await self.web.ws_connect("/call", headers={"Origin": call.URL})
+        await ws.send_json({"token": self.devices.enroll(self.devices.code()), "agent": "oscar"})
+        self.assertEqual((await ws.receive_json())["type"], "denied")
+        before = set((call.STATE / "calls").glob("*"))
+        ws = await self.dial("Camille", agent="oscar")
+        await self.send(ws, self.spoken("Kun je mij goed verstaan?") + bytes(32000 * 2))
+        got = await self.until(ws, lambda m: m["type"] == "work")
+        self.assertIn("Oscar", [m.get("who") for m in got])
+        await ws.close()
+        for _ in range(50):
+            if any("Opgehangen" in a.get("body", "") for _, a in self.calls):
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual({a["room"] for _, a in self.calls}, {"oscar"})
+        self.assertTrue(any("**Camille:**" in a.get("body", "") for _, a in self.calls))
+        # The timings are kept, the words are not.
+        new = "".join(f.read_text() for f in set((call.STATE / "calls").glob("*")) - before)
+        self.assertIn('"heard"', new)
+        self.assertNotIn("verstaan", new)
+        prompt = call.agents()["oscar"].system(call.Settings(call.STATE / "none.json"))
+        self.assertIn("de agent van Camille", prompt)
+        self.assertIn("husband Kas", prompt)
+        self.assertNotIn("Kas", prompt.split("Achtergrond")[0])
 
     async def test_talking_stops_the_answer(self):
         ws = await self.dial()

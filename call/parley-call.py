@@ -17,6 +17,10 @@ their own (`Line`), so it knows who said what, and is sent the others' voices.
 The agent hears all of it and is told to stay silent (`<stil/>`) when they talk
 to each other. A device belongs to a person, who can call only rooms they are in.
 
+A room Kas is not in (Oscar: Camille's) is private: Kas cannot call it, what is
+said is written only in that room (STATE/calls gets the timings without the
+words), and it has settings of its own.
+
 Real work goes to parley: the quick model ends its answer with
 `<werk>...</werk>`, and that becomes a scheduled run in the room's thread of
 this call. What the run posts there is told in the call. The thread also
@@ -89,14 +93,14 @@ SOUNDS_MAX = 100
 NEVER = SETTINGS["onderbreken"][2]
 
 PROMPT = """\
-Je bent @NAME@, de agent van Kas in de Matrix-room "@ROOM@" op zijn home lab.
+Je bent @NAME@, de agent van Kas in de Matrix-room "@ROOM@" op het home lab.
 Je zit nu met Kas in een telefoongesprek. Alles wat je schrijft, wordt meteen
 uitgesproken.
 
 - Praat gewoon Nederlands, zo lang als de instelling lengte zegt. Geen
   Markdown, lijsten, code, links of emoji. Schrijf getallen en afkortingen zoals je ze zegt.
 - Begin met een heel korte zin, liefst onder de zes woorden: die hoort Kas het
-  eerst, en dan hoeft hij niet te wachten.
+  eerst, en dan is het wachten korter.
 - Wat je leest komt uit spraakherkenning, en daar zitten vaak fouten in. Staat er
   iets vreemds, ga er dan van uit dat er iets anders is gezegd dat erop lijkt en
   wel in het gesprek past, en antwoord daarop. Kun je het niet raden, vraag dan
@@ -164,6 +168,14 @@ hierboven Kas staat, geldt het voor hen allemaal.
 RULES_OURS = """dan is het <werk>, ook als het om
   je eigen grondregels gaat: die staan in PROMPT in call/parley-call.py in de
   parley-repo."""
+PRIVATE = """\
+Dit is een privegesprek: tussen jou en Kas, zonder anderen aan de lijn.
+Wat je volgens je regels in de chat niet kunt, kun je hier ook niet; zeg dat dan
+eerlijk, en begin er geen <werk> voor.
+
+"""
+RULES_PRIVATE = """zeg dan eerlijk dat je dat
+  zelf niet kunt aanpassen."""
 RULES_THEIRS = """zeg dan dat Reinout, de agent
   van parley, dat kan aanpassen, en dat Kas hem daarvoor kan bellen."""
 
@@ -315,11 +327,16 @@ class Settings:
 class Journal:
     """What happened in one call, one JSON object per line."""
 
-    def __init__(self, folder):
+    WORDS = {"text", "said", "changed", "settings"}
+
+    def __init__(self, folder, private=False):
+        self.private = private  # keep what was said out of it
         self.path = folder / f"{datetime.datetime.now():%Y-%m-%d %H%M%S}.jsonl"
         self.start, self.rows = time.monotonic(), []
 
     def add(self, what, **more):
+        if self.private:
+            more = {k: v for k, v in more.items() if k not in self.WORDS}
         row = {"t": round(time.monotonic() - self.start, 2), "what": what, **more}
         self.rows.append(row)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -417,16 +434,20 @@ class Agent:
         ids = [m.removeprefix("@").split(":")[0] for m in self.profile.get("members", [])]
         self.people = [i.capitalize() for i in ids if i not in BOTS]
         self.group = len(self.people) > 1
+        self.private = bool(self.people) and OWNER not in self.people
+        self.caller = self.people[0] if self.private else OWNER  # who "Kas" is in the prompt
 
     def open_to(self, who):
-        return who == OWNER or who in self.people
+        return who in self.people or (who == OWNER and not self.private)
 
     def system(self, settings):
         """The quick model's system prompt."""
-        text = PROMPT.replace("@NAME@", self.name).replace("@ROOM@", self.room)
-        text = text.replace("@RULES@", RULES_OURS if self.room == "parley" else RULES_THEIRS)
-        text = text.replace("@GROUP@", GROUP.replace("@PEOPLE@", " en ".join(self.people)) if self.group else "")
-        return text.replace("@SETTINGS@", settings.explained()) + self.background()
+        rules = RULES_PRIVATE if self.private else RULES_OURS if self.room == "parley" else RULES_THEIRS
+        group = GROUP.replace("@PEOPLE@", " en ".join(self.people)) if self.group else ""
+        text = PROMPT.replace("@RULES@", rules).replace("@GROUP@", (PRIVATE if self.private else "") + group)
+        text = text.replace("@SETTINGS@", settings.explained())
+        text = re.sub(rf"\b{OWNER}\b", self.caller, text)
+        return text.replace("@NAME@", self.name).replace("@ROOM@", self.room) + self.background()
 
     def background(self):
         """What the room remembers: its newest summaries and last messages."""
@@ -511,7 +532,7 @@ class Brain:
         """Yields the answer's text as it comes."""
         async with self.lock:
             await self.start()
-            self.said.append(text if self.agent.group else f"Kas: {text}")
+            self.said.append(text if self.agent.group else f"{self.agent.caller}: {text}")
             answer, done = "", False
             try:
                 await self._send({"type": "user", "message": {"role": "user", "content": text}})
@@ -646,8 +667,8 @@ class Call:
     def __init__(self, models, agent):
         self.models, self.agent = models, agent
         self.lines = []
-        self.settings = Settings(STATE / "settings.json")
-        self.journal = Journal(STATE / "calls")
+        self.settings = Settings(STATE / (f"settings-{agent.room}.json" if agent.private else "settings.json"))
+        self.journal = Journal(STATE / "calls", agent.private)
         self.brain = Brain(self.settings, agent)
         self.note = ""  # for the quick model: what happened besides talking
         self.sounded = 0.0  # when the last answer started to sound
@@ -690,7 +711,7 @@ class Call:
     async def _set(self, new, by):
         changed = self.settings.change(new)
         if changed:
-            log.info("settings by %s: %s", by, changed)
+            log.info("settings by %s: %s", by, list(changed) if self.agent.private else changed)
             self.journal.add("set", by=by, changed=changed)
             if changed.keys() & {"pauze", "drempel"}:
                 for line in self.lines:
@@ -706,7 +727,7 @@ class Call:
             return
         if kind == "set":
             if await self._set(m.get("values"), "page"):
-                self.note += f"[Kas veranderde de instellingen op de pagina: {json.dumps(self.settings.now, ensure_ascii=False)}] "
+                self.note += f"[{self.agent.caller} veranderde de instellingen op de pagina: {json.dumps(self.settings.now, ensure_ascii=False)}] "
         elif kind == "hush":
             self.journal.add("hush")
             self.heard = ""
@@ -948,7 +969,7 @@ class Call:
             await self.tell(type="error", text=str(e))
         finally:
             if said:
-                kas_line = "" if not kas else f"{text}\n\n" if self.agent.group else f"**Kas:** {text}\n\n"
+                kas_line = "" if not kas else f"{text}\n\n" if self.agent.group else f"**{self.agent.caller}:** {text}\n\n"
                 if self.agent.group:
                     kas_line = re.sub(r"^(\w+):", r"**\1:**", kas_line, flags=re.M).replace("\n**", "\n\n**")
                 self.spawn(self._log(f"{kas_line}**{self.agent.name}:** {' '.join(said)}"))
@@ -961,7 +982,7 @@ class Call:
             now = json.dumps(changed, ensure_ascii=False) if changed else "niets"
             self.note += f"[door jou net echt veranderd: {now}] "
         except ValueError:
-            log.warning("not a setting: %s", order)
+            log.warning("not a setting: %s", "(private)" if self.agent.private else order)
 
     async def _sentence(self, text, said, since, kas):
         begun = time.monotonic()
